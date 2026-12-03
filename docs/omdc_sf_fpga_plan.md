@@ -409,11 +409,15 @@
 
 ### 7.3 RTL 驗證
 
-- Verilator + cocotb：輸入 PCAP，輸出正規化事件與快照記錄，**逐筆與 hwmodel 比對**；
-  快照序列要求與參考完全相同（內容、順序、沒有多也沒有漏）——同 `tests/test_view.cpp` 的標準。
+- Verilator＋C++ testbench（原本規劃 cocotb）：testbench 直接 `#include` 本 repo 的 C++ 參考模型，同一串 datagram
+  同時餵給模型與 RTL，**逐筆比對**輸出事件；快照序列要求與參考完全相同（內容、順序、沒有多也沒有漏）——同
+  `tests/test_view.cpp` 的標準。不需要 Python／cocotb 環境，跑得快（前端完整版約 4 秒），並由 `ctest` 涵蓋。
+  第 2 階段前端已依此完成（`hw/tb/tb_omdc_frontend.cpp`）：序列模式下事件與統計計數器和 `omdc::Arbiter` 完全相同；
+  並行模式下兩埠同時線速輸入，訊息完全相同。
 - Constrained random（封包切法、A/B 時間差、丟包率）＋功能覆蓋率（每種仲裁情況、每種 hazard 距離、每個 tick 分段）。
 - 形式驗證（SymbiYosys）：仲裁器（每個序號恰好處理一次、不亂序）、委託表（插入後一定查得到、刪除後查不到）。
 - 植入錯誤檢查測試本身（本 repo 的慣例）：例如 forwarding 漏掉一拍、部分重疊少跳一則、補位漏看在途寫入，測試都必須抓到。
+  前端的植入錯誤腳本：`hw/tb/mutation_check.py`（12 種，全部抓到）。
 
 ### 7.4 硬體在環
 
@@ -465,7 +469,7 @@ SP 的 Aggregate Order Book Update (53) 是交易所算好的 10 個 tick 深度
 | `include/obl/omdc/book_adapter.hpp` | → `L3Book`、aggregate 簿、`EventRecorder` | 全部 book 變體與 benchmark 自動涵蓋 |
 | `include/obl/hwmodel/` | 位元精確硬體模型 | `ViewFirstEngine` 的補位與發佈保證 |
 | `tools/gen.cpp`、`tools/itch.cpp` | `--format omdc`；ITCH 爆量轉 OMD-C PCAP | 現有產生器與 `.pkt` 重建 |
-| `hw/rtl/`、`hw/tb/`、`hw/vectors/` | SystemVerilog RTL、cocotb 測試、hwmodel 產生的向量 | — |
+| `hw/rtl/`、`hw/tb/` | SystemVerilog RTL、Verilator C++ testbench（直接連結 C++ 參考模型，不另存向量） | `omdc::Arbiter`、`tools/omdc_synth.hpp` |
 
 建議的第一步：**第 0 階段的 C++ OMD-C decoder＋`obl_dump` 支援**。它不依賴板卡決策，
 一拿到錄檔就能回答 R1、R2、R4、R6，這些答案決定後面所有的容量與架構選擇。
@@ -477,3 +481,17 @@ SP 的 Aggregate Order Book Update (53) 是交易所算好的 10 個 tick 深度
 有掉包＋恢復的簿與無損版本 checksum 相同。尚未做：RTS client（§6.2）。
 `obl_dump --format omdc` 已輸出 R1（存活委託高峰）、R6（新單距最佳價 tick 分佈）、每封包訊息數，以及 R2/R3
 的檢查指標（unknown order、modify 數量增加次數），等真實錄檔。
+
+**第 2 階段前端 RTL（2026-12-03）**：`hw/rtl/` 完成 MAC 介面 → Eth/VLAN/IPv4/UDP → 每埠 FIFO → 訊息層級 A/B 仲裁
+（§4.3 的全部情況，加上 heartbeat placeholder、暫存複本升級、overflow、Sequence Reset 去重）→ 切割（§4.4）→
+正規化事件（§4.5 的子集：尚無 kind、slot、tick）。與 §4.3 原構想的差異：
+
+- 仲裁器在讀完標頭（兩拍讀 6 個 word）後決定，不在標頭到齊前「認領」序號：兩埠共用一個仲裁器、一次處理一個封包，
+  兩線同時到達時以 rx 時間戳較早者優先，所以不會重複處理。
+- 輸家（重複封包）不是緩衝在 1,500 B 的小 FIFO：每埠 FIFO 2,048 words（8 KiB），frame 收完後一拍整個丟掉；
+  兩線同時線速、同樣切法的爆量可以完全吸收（暫存再重放的封包 word 要花兩次，FIFO 的深度是為了它）。
+- 序號超前的封包存在 hold slot（每頻道最多 MAXH 個，2 KiB 一個），補洞後從 slot 記憶體重放。
+- cut-through 之下訊息結構錯誤無法整包丟棄：已送出的照送，其餘回報 `MALFORMED [first, last]`，由下游當成 gap 處理。
+
+延遲（閒置）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns），不含 MAC/PCS。尚未做：合成／時序收斂、MAC/PCS 與 CDC、
+DMA、spread table 換算、第 3 階段簿引擎。

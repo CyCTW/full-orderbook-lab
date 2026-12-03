@@ -168,6 +168,56 @@ Refresh 恢復：手寫情境逐步核對事件順序（盤中加入、快照太
 恢復層的植入錯誤（允許緩衝與快照之間留一則洞、`seq == LastSeqNum` 的緩衝訊息重放、套用前不清頻道、不檢查 gap 結尾、
 恢復中再 gap 不提高門檻、忽略 refresh gap、不偵測盤中加入、gap 恢復不記 gap 結尾）也都會被抓到。
 
+## OMD-C 前端 RTL（`hw/`）
+
+規劃文件的第 2 階段：兩個 MAC 埠（A/B 線）→ Eth/VLAN/IPv4/UDP 解析與頻道對應 → 每埠封包 FIFO →
+訊息層級 A/B 仲裁（含 hold slot）→ 訊息切割 → 正規化事件。SystemVerilog，32-bit datapath、單一時脈
+（目標 322 MHz，即 10GbE 線速）。
+
+| 檔案 | 內容 |
+|---|---|
+| `omdc_pkg.sv` | op 碼、MsgType、各類型最小長度（與 C++ 相同）、side 位移、little-endian 欄位擷取 |
+| `eth_udp_rx.sv` | 可選 VLAN、IPv4（IHL 5、不分段、UDP）、`(group, port) → (channel, line)` 表；payload 重新對齊成 32-bit word；最後一個 word 等 frame 結束才送，MAC 錯誤與截斷隨 last 一起標記 |
+| `pkt_fifo.sv` | 每埠 FIFO：整個 frame 放得下才收（溢位只丟整包，仲裁器不會等不到 word）；一次看 4 個 word、可一次彈出 4 個；記錄每個 frame 的結尾，重複封包讀完標頭後一拍丟掉其餘部分 |
+| `omdc_arbiter.sv` | `omdc::Arbiter` 的 RTL：heartbeat placeholder、Sequence Reset（兩種序號慣例、另一線複本去重）、late join、重複／部分重疊／hold、暫存複本升級、超過 MAXH 宣告 overflow gap、drain、hold 逾時掃描、`flush`（= `finish()`）；兩埠以 rx 時間戳較早者優先 |
+| `omdc_split.sv` | 依 MsgSize 切割，每則訊息前 32 bytes 對齊到 byte 0，最後一個 byte 一到就送出（cut-through）；跳過部分重疊中已送過的訊息 |
+| `omdc_decode.sv` | 正規化事件：ADD / MODIFY / DELETE / ADD_ODD / DELETE_ODD / TRADE / TRADE_CXL / SEQ_RESET / DR / REFRESH_END / OTHER / GAP / MALFORMED |
+| `omdc_frontend.sv` | 頂層（含所有計數器） |
+
+驗證（`hw/tb/tb_omdc_frontend.cpp`，Verilator C++ testbench；`ctest` 跑 `--quick`）：同一串 datagram 同時餵給
+C++ `omdc::Arbiter`（reference model）與 RTL。
+
+- **序列模式**（一次一個 frame，等 RTL 閒置）：**逐筆事件與 18 個統計計數器完全相同**。涵蓋定向情境（reset 兩種序號慣例與去重、
+  heartbeat gap 與時間推進、hold／補洞／暫存複本升級、overflow、late join 與全部訊息類型、奇數長度訊息與 PktSize 之後的多餘 bytes、
+  最小 frame 補齊、兩頻道交錯、end of input、malformed 標頭與解析器要丟棄的 frame）、合成 session（單線、A 掉包、B 掉包、
+  兩線都掉、加 refresh 頻道）與 16 輪隨機兩線切法。
+- **並行模式**（兩埠同時、線速）：frame 依擷取時間上線，受線速限制往後排；rx 時間戳＝payload 實際進 FIFO 的時間，
+  model 用同一組時間戳、同一順序。兩線切法相同（真實 feed）、時間差 0 ns／300 ns／1 µs／20 µs、各自掉包：送出的訊息與 model
+  完全相同，**沒有任何 frame 被拒收**；B 線隨機重切（多數 B 封包部分重疊，必須逐 word 走過）也相同。過載（大量 hold、8 倍密度）
+  時 FIFO 拒收整個 frame，檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於 model 的同序號訊息。
+- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
+  還在進來時就已送出。
+- **吞吐**：依序送達的封包花「word 數＋約 4 拍」，重複封包在 frame 收完後約 5 拍；暫存（亂序）的封包要寫入再重放，word 花兩次。
+  每埠 FIFO 2,048 words（8 KiB）。
+- **植入錯誤**（`hw/tb/mutation_check.py`，一次植入一個、重建、跑 `--quick`）：部分重疊少跳一則、暫存複本升級條件錯、
+  heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、兩埠固定優先（不看時間戳）、
+  丟 frame 時多丟下一個 frame 的一個 word、切割器跳過的訊息多一則、Add Order 價格位移錯一個 byte、2-byte 結尾當成完整 word、
+  VLAN 沒有位移 payload——12 種都會被抓到。
+
+RTL 與 C++ 的刻意差異：訊息結構錯誤（MsgSize < 4、超出 PktSize、訊息數不足）時 C++ 整包丟棄，RTL 是 cut-through、
+已送出的訊息收不回，所以送到出錯處為止，再對沒送出的序號送一個 `MALFORMED [first, last]` 事件（testbench 直接檢查期望事件）；
+結構正確的封包兩者完全相同。FIFO 拒收的 frame 計入 `cnt_fifo_overflows`。
+
+資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36），FIFO 每埠約 2 個 BRAM36。
+尚未做：合成與時序收斂（slot 搜尋是對全部 slot 的組合邏輯，頻道多時要改成每頻道維護最小值）、MAC/PCS 與 CDC、DMA、
+頻道 kind（refresh / DR / 零股）、spread table 換算（§4.6）、簿引擎（第 3 階段）。
+
+```bash
+# 需要 Verilator（5.020 測過）；找不到時 CMake 自動略過（-DOBL_WITH_RTL=OFF 可關掉）
+./build/tb_omdc_frontend           # 完整版；--quick 是 ctest 用的較小版本
+python3 hw/tb/mutation_check.py    # 植入錯誤檢查（約 2 分鐘）
+```
+
 ## 合成資料模型（`include/obl/sim/generator.hpp`）
 
 - 事件比例預設 add 45% / delete 38% / modify 7% / replace 5% / execution 5%
@@ -602,3 +652,5 @@ Nasdaq ITCH 熱門 20 檔、模擬封包、≥20 筆的爆量封包 p50（同一
 - [x] OMD-C refresh 頻道（快照＋即時封包緩衝，依 Refresh Complete 的 LastSeqNum 對齊）
 - [ ] OMD-C RTS client（小缺口補洞，省下 refresh；每日 1,000 次請求預算）
 - [ ] OMD-C SF 硬體（FPGA）解行情：規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)
+  - [x] 第 2 階段前端 RTL（MAC → UDP → A/B 仲裁 → 切割 → 正規化事件），與 C++ 仲裁器逐筆一致（`hw/`）
+  - [ ] 合成／時序收斂、MAC/PCS、DMA；第 3 階段簿引擎

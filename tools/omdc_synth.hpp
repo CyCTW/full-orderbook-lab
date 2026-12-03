@@ -17,7 +17,8 @@
 //
 // Lines: line A gets one OMD packet per XDP packet; line B frames the same
 // message stream differently (random split points, packets spanning A packet
-// boundaries), arrives `skew_ns` later, and both lines can drop packets
+// boundaries) -- or, with `b_same_framing`, sends A's packets as the exchange
+// does -- arrives `skew_ns` later, and both lines can drop packets
 // independently (recoverable from the other line) or together (a real gap).
 //
 // Refresh channel (enable_refresh): every `every` real-time messages the
@@ -46,6 +47,7 @@ namespace obl::tools {
 
 struct OmdcLineConfig {
   bool line_b = false;
+  bool b_same_framing = false;    // line B repeats line A's packets (the real feed) instead of re-framing
   std::uint64_t skew_ns = 2'000;  // line B arrives this much later
   double drop_a = 0, drop_b = 0;  // per packet, independent
   double drop_both = 0;           // per A packet: its messages are lost on both lines
@@ -92,6 +94,19 @@ class OmdcLines {
         emit(0, ts, seq, msgs, start, i);
         ++st_.packets_a;
       }
+      if (cfg_.line_b && cfg_.b_same_framing) {
+        if (lost || (cfg_.drop_b > 0 && rng_.chance(cfg_.drop_b))) {
+          ++st_.dropped_b;
+        } else {
+          emit(1, ts + cfg_.skew_ns, seq, msgs, start, i);
+          ++st_.packets_b;
+        }
+      }
+    }
+    if (cfg_.line_b && cfg_.b_same_framing) {
+      seq_ += static_cast<std::uint32_t>(msgs.size());
+      st_.messages += msgs.size();
+      return;
     }
     for (std::size_t k = 0; k < msgs.size(); ++k) pending_.push_back({first + static_cast<std::uint32_t>(k), msgs[k]});
     seq_ += static_cast<std::uint32_t>(msgs.size());
@@ -101,7 +116,7 @@ class OmdcLines {
 
   // Ends the stream: flushes line B and sends a heartbeat on each line.
   void finish() {
-    if (cfg_.line_b) flush_b(last_ts_ + cfg_.skew_ns, true);
+    if (cfg_.line_b && !cfg_.b_same_framing) flush_b(last_ts_ + cfg_.skew_ns, true);
     st_.lost_messages = 0;
     for (std::uint32_t s = 1; s < seq_; ++s) st_.lost_messages += s >= sent_.size() || !sent_[s];
     std::uint8_t hb[omdc::kPacketHeaderSize];

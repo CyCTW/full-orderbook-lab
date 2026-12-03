@@ -99,3 +99,27 @@ foreach(t test_xdp test_book test_itch test_view test_omdc)
   target_link_libraries(${t} PRIVATE obl)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# RTL (hw/): Verilator testbenches against the C++ reference models.
+option(OBL_WITH_RTL "Build the Verilator RTL testbenches (needs verilator)" ON)
+if(OBL_WITH_RTL)
+  find_package(verilator QUIET HINTS $ENV{VERILATOR_ROOT} /usr/share/verilator)
+  if(verilator_FOUND)
+    set(OBL_OMDC_RTL
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/pkt_fifo.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/eth_udp_rx.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_arbiter.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_split.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_decode.sv
+      ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_frontend.sv)
+    add_executable(tb_omdc_frontend hw/tb/tb_omdc_frontend.cpp)
+    # Headers only: the repo's warning flags would also apply to Verilator's generated code.
+    target_include_directories(tb_omdc_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_omdc_frontend SOURCES ${OBL_OMDC_RTL} TOP_MODULE omdc_frontend PREFIX Vomdc_frontend
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
+    add_test(NAME tb_omdc_frontend COMMAND tb_omdc_frontend --quick)
+  else()
+    message(STATUS "verilator not found: RTL testbenches skipped")
+  endif()
+endif()

@@ -197,7 +197,7 @@ void dispatch_messages(const std::uint8_t* data, const PacketHeader& h, MsgConte
 
 struct ArbiterConfig {
   std::uint64_t hold_ns = 1'000'000;            // how long a hole may wait for the other line
-  std::size_t max_held_packets = 8192;          // per channel; beyond this the oldest hole is declared lost
+  std::size_t max_held_packets = 8192;          // per channel (packets + heartbeat placeholders); beyond this the oldest hole is declared lost
   std::uint64_t reset_dedup_ns = 1'000'000'000; // a second Sequence Reset within this window is the other line's copy
 };
 
@@ -282,6 +282,8 @@ class Arbiter {
         if (inserted) {
           it->second.rx_ns = rx_ns;
           note_hole(ch, rx_ns, true);
+          // Placeholders take a hold slot too (fixed-size tables in hardware).
+          if (ch.held.size() > cfg_.max_held_packets) declare_gap(ch, v, GapCause::Overflow);
         }
       }
       return;
