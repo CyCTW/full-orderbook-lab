@@ -33,12 +33,19 @@
 
 namespace obl::omdc {
 
+enum class Source : std::uint8_t {
+  Realtime,  // straight from line arbitration
+  Snapshot,  // refresh snapshot content being applied (seq = the snapshot's LastSeqNum)
+  Buffered,  // realtime message held during recovery, applied after the snapshot
+};
+
 struct MsgContext {
   std::uint32_t channel;
   std::uint32_t seq;        // sequence number of this message
   std::uint64_t send_time;  // packet SendTime
   std::uint64_t rx_ns;      // receive time of the packet that delivered it
   std::uint8_t line;        // line that delivered it
+  Source source = Source::Realtime;
 };
 
 enum class GapCause : std::uint8_t {
@@ -65,6 +72,11 @@ struct NullVisitor {
   void on_other(const MsgContext&, std::uint16_t /*type*/, const std::uint8_t* /*msg*/, std::uint16_t /*size*/) {}
   // Messages [first, last] of `channel` are lost (never applied).
   void on_gap(std::uint32_t /*channel*/, std::uint32_t /*first*/, std::uint32_t /*last*/, GapCause) {}
+  // Recovery (SnapshotSync): drop everything known about the securities of a
+  // real-time channel (a snapshot is about to be applied).
+  void on_channel_clear(std::uint32_t /*channel*/) {}
+  // Recovery: the channel's book is stale (live = false) / up to date again.
+  void on_channel_state(std::uint32_t /*channel*/, bool /*live*/) {}
 };
 
 struct DecodeStats {
@@ -120,7 +132,45 @@ inline bool validate_packet(const std::uint8_t* data, std::size_t len, PacketHea
   return true;
 }
 
+// Offset of the Side field for order messages (0 = none).
+inline constexpr std::size_t side_offset(std::uint16_t type) {
+  switch (type) {
+    case kAddOrder: return 24;
+    case kModifyOrder: return 20;
+    case kDeleteOrder: return 16;
+    case kAddOddLotOrder: return 26;
+    case kDeleteOddLotOrder: return 18;
+    default: return 0;
+  }
+}
+
+// Decodes and dispatches one message whose size is already validated
+// (MsgSize >= min_msg_size(type)).
+template <class Visitor>
+void dispatch_one(const std::uint8_t* p, std::uint16_t size, std::uint16_t type, const MsgContext& ctx, Visitor& v) {
+  switch (type) {
+    case kAddOrder: v.on_add(ctx, decode_add_order(p)); break;
+    case kModifyOrder: v.on_modify(ctx, decode_modify_order(p)); break;
+    case kDeleteOrder: v.on_delete(ctx, decode_delete_order(p)); break;
+    case kAddOddLotOrder: v.on_add_odd_lot(ctx, decode_add_odd_lot_order(p)); break;
+    case kDeleteOddLotOrder: v.on_delete_odd_lot(ctx, decode_delete_odd_lot_order(p)); break;
+    case kTrade: v.on_trade(ctx, decode_trade(p)); break;
+    case kTradeCancel: v.on_trade_cancel(ctx, decode_trade_cancel(p)); break;
+    case kSecurityDefinition: v.on_security_definition(ctx, decode_security_definition(p)); break;
+    case kTradingSessionStatus: v.on_trading_session_status(ctx, decode_trading_session_status(p)); break;
+    case kSecurityStatus: v.on_security_status(ctx, decode_security_status(p)); break;
+    case kSequenceReset: v.on_sequence_reset(ctx, decode_sequence_reset(p)); break;
+    case kDisasterRecoverySignal: v.on_disaster_recovery(ctx, decode_disaster_recovery_signal(p)); break;
+    case kRefreshComplete: v.on_refresh_complete(ctx, decode_refresh_complete(p)); break;
+    default: v.on_other(ctx, type, p, size); break;
+  }
+}
+
 // Dispatches the messages of a validated packet, starting at message index `skip`.
+// A visitor with `bool intercept(const MsgContext&, std::uint16_t type,
+// const std::uint8_t* msg, std::uint16_t size)` sees every (size-checked)
+// message first and takes it over by returning true (used by SnapshotSync to
+// buffer messages during recovery).
 template <class Visitor>
 void dispatch_messages(const std::uint8_t* data, const PacketHeader& h, MsgContext ctx, unsigned skip, Visitor& v,
                        DecodeStats& st) {
@@ -135,47 +185,10 @@ void dispatch_messages(const std::uint8_t* data, const PacketHeader& h, MsgConte
       if (size < min_msg_size(type)) {
         ++st.short_messages;
       } else {
-        switch (type) {
-          case kAddOrder: {
-            const AddOrder m = decode_add_order(p);
-            if (!valid_side(m.side_raw)) ++st.bad_side;
-            v.on_add(ctx, m);
-            break;
-          }
-          case kModifyOrder: {
-            const ModifyOrder m = decode_modify_order(p);
-            if (!valid_side(m.side_raw)) ++st.bad_side;
-            v.on_modify(ctx, m);
-            break;
-          }
-          case kDeleteOrder: {
-            const DeleteOrder m = decode_delete_order(p);
-            if (!valid_side(m.side_raw)) ++st.bad_side;
-            v.on_delete(ctx, m);
-            break;
-          }
-          case kAddOddLotOrder: {
-            const AddOddLotOrder m = decode_add_odd_lot_order(p);
-            if (!valid_side(m.side_raw)) ++st.bad_side;
-            v.on_add_odd_lot(ctx, m);
-            break;
-          }
-          case kDeleteOddLotOrder: {
-            const DeleteOddLotOrder m = decode_delete_odd_lot_order(p);
-            if (!valid_side(m.side_raw)) ++st.bad_side;
-            v.on_delete_odd_lot(ctx, m);
-            break;
-          }
-          case kTrade: v.on_trade(ctx, decode_trade(p)); break;
-          case kTradeCancel: v.on_trade_cancel(ctx, decode_trade_cancel(p)); break;
-          case kSecurityDefinition: v.on_security_definition(ctx, decode_security_definition(p)); break;
-          case kTradingSessionStatus: v.on_trading_session_status(ctx, decode_trading_session_status(p)); break;
-          case kSecurityStatus: v.on_security_status(ctx, decode_security_status(p)); break;
-          case kSequenceReset: v.on_sequence_reset(ctx, decode_sequence_reset(p)); break;
-          case kDisasterRecoverySignal: v.on_disaster_recovery(ctx, decode_disaster_recovery_signal(p)); break;
-          case kRefreshComplete: v.on_refresh_complete(ctx, decode_refresh_complete(p)); break;
-          default: v.on_other(ctx, type, p, size); break;
-        }
+        if (const std::size_t so = side_offset(type); so && !valid_side(load_le<std::uint16_t>(p + so))) ++st.bad_side;
+        bool taken = false;
+        if constexpr (requires { v.intercept(ctx, type, p, size); }) taken = v.intercept(ctx, type, p, size);
+        if (!taken) dispatch_one(p, size, type, ctx, v);
       }
     }
     p += size;

@@ -7,8 +7,13 @@
 //   OMD-C (same order flow, translated; see tools/omdc_synth.hpp):
 //   obl_gen --format omdc --out data/omdc.pcap [...] [--ab] [--skew-ns 2000]
 //           [--drop-a P] [--drop-b P] [--drop-both P]
+//           [--refresh-every N [--refresh-msgs K] [--drop-refresh P]]
 //     --ab        line B frames the messages differently and arrives --skew-ns later
 //     --drop-*    drop packets on one line (recoverable) or on both (a real gap)
+//     --refresh-every  also write a refresh channel (port 51100, groups 233.238.3.1 /
+//                 233.238.4.1 with --ab): a snapshot every N real-time messages, sent
+//                 K messages per real-time packet; --drop-refresh drops refresh packets
+//                 on both refresh lines (breaks the snapshot in flight)
 
 #include <chrono>
 #include <cstdio>
@@ -38,14 +43,19 @@ struct PcapOut {
 
 constexpr std::uint32_t kOmdcLineA = 0xE9EE0101;  // 233.238.1.1
 constexpr std::uint32_t kOmdcLineB = 0xE9EE0201;  // 233.238.2.1
+constexpr std::uint32_t kOmdcRefreshA = 0xE9EE0301;  // 233.238.3.1
+constexpr std::uint32_t kOmdcRefreshB = 0xE9EE0401;  // 233.238.4.1
 constexpr std::uint16_t kOmdcPort = 51000;
+constexpr std::uint16_t kOmdcRefreshPort = 51100;
 
+// Lines 0/1: real-time A/B; 2/3: refresh A/B.
 struct OmdcPcapOut {
   obl::pcap::Writer& w;
   std::uint64_t bytes = 0;
   void packet(int line, std::uint64_t ts, const std::uint8_t* p, std::size_t n) {
-    w.write_udp(ts, kSource + static_cast<std::uint32_t>(line), line ? kOmdcLineB : kOmdcLineA, kOmdcPort, kOmdcPort,
-                p, n);
+    static constexpr std::uint32_t groups[4] = {kOmdcLineA, kOmdcLineB, kOmdcRefreshA, kOmdcRefreshB};
+    const std::uint16_t port = line < 2 ? kOmdcPort : kOmdcRefreshPort;
+    w.write_udp(ts, kSource + static_cast<std::uint32_t>(line), groups[line & 3], port, port, p, n);
     bytes += n;
   }
 };
@@ -63,11 +73,21 @@ int run_omdc(const obl::tools::Args& args, const obl::sim::GenConfig& cfg, const
   lc.drop_both = args.num("drop-both", 0);
   lc.seed = cfg.seed ^ 0x5EED;
   tools::OmdcLines<OmdcPcapOut> lines(sink, lc);
+  tools::OmdcLineConfig rc = lc;
+  rc.first_line = 2;
+  rc.drop_a = rc.drop_b = 0;
+  rc.drop_both = args.num("drop-refresh", 0);
+  rc.seed = lc.seed ^ 0xF00D;
+  tools::OmdcLines<OmdcPcapOut> refresh(sink, rc);
   tools::XdpToOmdc<tools::OmdcLines<OmdcPcapOut>> translate(lines);
+  tools::OmdcRefreshConfig rcfg;
+  rcfg.every = args.u64("refresh-every", 0);
+  rcfg.msgs_per_batch = args.u64("refresh-msgs", rcfg.msgs_per_batch);
+  if (rcfg.every) translate.enable_refresh(refresh, rcfg);
   sim::PacketBuilder<decltype(translate)> packets(translate, cfg.max_msgs_per_packet, cfg.seed);
   sim::FlowGenerator<decltype(packets)> gen(cfg, packets);
   gen.run();
-  lines.finish();
+  translate.finish();
   const auto& st = lines.stats();
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("wrote %s: %llu OMD-C messages, line A %llu packets (%llu dropped), line B %llu packets (%llu dropped), "
@@ -76,6 +96,15 @@ int run_omdc(const obl::tools::Args& args, const obl::sim::GenConfig& cfg, const
               static_cast<unsigned long long>(st.dropped_a), static_cast<unsigned long long>(st.packets_b),
               static_cast<unsigned long long>(st.dropped_b), static_cast<unsigned long long>(st.lost_messages),
               sink.bytes / 1e6, static_cast<unsigned long long>(gen.live_orders()), secs);
+  if (rcfg.every) {
+    const auto& rs = refresh.stats();
+    std::printf("refresh channel (port %u): %llu snapshots, %llu messages, line A %llu packets (%llu dropped)%s; "
+                "decode with --refresh %u:%u\n",
+                kOmdcRefreshPort, static_cast<unsigned long long>(translate.snapshots()),
+                static_cast<unsigned long long>(rs.messages), static_cast<unsigned long long>(rs.packets_a),
+                static_cast<unsigned long long>(rs.dropped_a), lc.line_b ? ", plus line B" : "", kOmdcRefreshPort,
+                kOmdcPort);
+  }
   return 0;
 }
 
@@ -86,7 +115,8 @@ int main(int argc, char** argv) {
   if (args.has("help")) {
     std::puts("usage: obl_gen --out FILE.pcap [--messages N] [--symbols N] [--seed N] [--target-orders N]\n"
               "               [--zipf S] [--far P] [--clear P] [--ab]\n"
-              "               [--format omdc [--skew-ns N] [--drop-a P] [--drop-b P] [--drop-both P]]");
+              "               [--format omdc [--skew-ns N] [--drop-a P] [--drop-b P] [--drop-both P]\n"
+              "                              [--refresh-every N [--refresh-msgs K] [--drop-refresh P]]]");
     return 0;
   }
   obl::sim::GenConfig cfg;

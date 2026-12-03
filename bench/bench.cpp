@@ -2,7 +2,7 @@
 //
 //   obl_bench FILE.pcap[.gz] [--repeat 3] [--latency] [--only SUBSTR] [--reserve N]
 //                            [--prefetch K [--prefetch-min-orders N]] [--port P] [--key-by-group] [--tick cent|mpv|none] [--no-fork]
-//                            [--format omdc [--hold-us US]]   (HKEX OMD-C SF capture)
+//                            [--format omdc [--hold-us US] [--refresh R:T]]   (HKEX OMD-C SF capture)
 //
 // The capture is decoded once into feed-neutral events; each variant then
 // replays the same events. Every variant runs in a forked child so it starts
@@ -252,7 +252,8 @@ int main(int argc, char** argv) {
   tools::Args args(argc, argv);
   if (args.positional().empty() && !args.has("events")) {
     std::puts("usage: obl_bench (FILE.pcap[.gz]... | --events FILE.ev) [--repeat N] [--latency] [--only SUBSTR] [--reserve N]\n"
-              "                 [--prefetch K [--prefetch-min-orders N]] [--port P] [--key-by-group] [--tick cent|mpv|none] [--no-fork]");
+              "                 [--prefetch K [--prefetch-min-orders N]] [--port P] [--key-by-group] [--tick cent|mpv|none] [--no-fork]\n"
+              "                 [--format omdc [--hold-us US] [--refresh R:T[,...]]]");
     return 1;
   }
   const tools::FeedOptions opt(args);

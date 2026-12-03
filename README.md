@@ -111,6 +111,7 @@ CMake 會用 FetchContent 抓 abseil（20260526.0）、ankerl::unordered_dense�
 | `decoder.hpp` | 封包結構檢查、**訊息層級 A/B 仲裁**、heartbeat gap 偵測、Sequence Reset |
 | `book_adapter.hpp` | → 任何 book 變體（`L3Book`、aggregate 簿）；證券參考資料；feed 不變量檢查 |
 | `event_recorder.hpp` | → `book::Event`（給 `obl_bench`） |
+| `recovery.hpp` | Refresh 頻道恢復（`SnapshotSync`）：盤中加入、gap、DR Signal 2 之後用快照重建頻道 |
 | `spread_table.hpp` | 價格 ↔ tick 索引（依 SpreadTableCode 分段；表格可由檔案載入） |
 
 仲裁語意（與 XDP 版本的差異）：
@@ -126,13 +127,30 @@ Book 對應：board lot 簿的 key 是 SecurityCode，零股簿是 SecurityCode 
 **數量增加視為失去排隊優先權**（`OrderBookPosition` 對證券一律為 0，feed 無法確認，需用真實資料驗證）；
 Trade 不改簿；Sequence Reset 清該頻道、DR Signal 1 清全部。
 
+Refresh 恢復（`SnapshotSync`，規格 §4.4）：refresh 頻道和即時頻道走同一個仲裁器（各自的序號），`SnapshotSync`
+夾在仲裁器與 book adapter 之間。即時頻道在三種情況進入恢復：盤中才加入（第一則不是 Sequence Reset）、宣告 gap
+（RTS 補洞尚未實作，所以 gap 直接走 refresh）、DR Signal 2。恢復期間即時訊息只緩衝不套用；refresh 頻道丟棄到第一個
+Refresh Complete，收集到下一個 Refresh Complete，其 `LastSeqNum` 就是快照對齊的即時序號。快照**只有在不留洞時才套用**：
+`LastSeqNum` 不早於任何已發生 gap 的結尾，且緩衝的第一則 ≤ `LastSeqNum + 1`；否則略過、等下一份。套用＝清掉該頻道的簿
+（`on_channel_clear`）→ 快照的 Add Order 等 → 緩衝中序號 > `LastSeqNum` 的訊息依序套用 → 回到 LIVE。快照收集中
+refresh 頻道出現 gap（refresh 不能重傳）則整份作廢。visitor 從 `MsgContext::source` 分得出即時／快照／緩衝來源，
+`on_channel_state` 回報頻道 stale／live。
+
 ```bash
 # 合成 OMD-C 資料（同一套 order flow 由 XDP 轉譯；B 線用不同的封包切法、晚 --skew-ns 到）
 ./build/obl_gen --format omdc --out data/omdc.pcap --messages 1e6 --ab --drop-a 0.02 --drop-b 0.02 --drop-both 0.0005
 # 檢查：仲裁/gap 統計、每封包訊息數、存活委託高峰、新單距最佳價幾個 tick、feed 不變量
 ./build/obl_dump --format omdc data/omdc.pcap --profile 250000 [--print 50] [--spread-file tables.txt] [--hold-us 1000]
 ./build/obl_bench --format omdc data/omdc.pcap --repeat 3
+
+# 加上 refresh 頻道（port 51100；每 N 則即時訊息拍一次快照，每個即時封包夾帶 K 則 refresh 訊息）
+./build/obl_gen --format omdc --out data/omdc_rf.pcap --messages 2e6 --ab --drop-a 0.01 --drop-both 0.0002 \
+    --refresh-every 50000 --refresh-msgs 400 --drop-refresh 0.0002
+./build/obl_dump --format omdc data/omdc_rf.pcap --refresh 51100:51000   # 印出恢復統計；obl_bench 也接受 --refresh
 ```
+
+上面這份有掉包的錄檔加 `--refresh` 解完，最後的簿和同一 seed 無掉包版本的 checksum（全深度＋排隊順序）完全相同，
+18 個 book 變體一致；不加 `--refresh` 時 refresh 頻道會被當成即時頻道解（快照重複新增委託），`obl_dump` 會提示。
 
 拿到真實錄檔時要看的指標（都應該是 0，否則代表 layout、語意或錄檔有問題）：unknown-order refs（錄檔若從盤中開始則例外）、
 side mismatches、off-grid prices（需載入現行 spread table）、`OrderBookPosition != 0`、crossed books、short msgs、bad side。
@@ -142,8 +160,13 @@ side mismatches、off-grid prices（需載入現行 spread table）、`OrderBook
 heartbeat gap、reset 兩種序號慣例、暫存上限；**隨機性質測試**（兩線隨機切法、各自掉包、同時掉包、時間差：每則最多處理一次、
 依序、處理過的加上回報的 gap 正好涵蓋整個序列，hold 無上限時回報的缺漏正好等於兩線都沒送到的訊息）；
 adapter 與直接操作 L3 book 的結果（含排隊順序）一致；XDP 原始 order flow 與轉譯成 OMD-C、經兩線掉包後重建的 book 完全相同。
+Refresh 恢復：手寫情境逐步核對事件順序（盤中加入、快照太舊、緩衝 ≤ `LastSeqNum` 丟棄 / > 的依序重放、refresh gap
+作廢快照、只靠 heartbeat 發現的尾端 gap、恢復中再 gap、DR Signal 2、到結尾仍未恢復）；端對端：盤中 40% 才加入、
+即時頻道兩線同時掉包、再加上 refresh 頻道掉包，三種情況最後的簿都和無損版本 checksum 相同（adapter 與 event 兩條路徑）。
 植入錯誤（部分重疊沒跳過、不暫存直接報 gap、忽略 heartbeat、補洞後計時器重設、reset 忽略 NewSeqNo、
 零股混進整股簿、漏 side 檢查、暫存沒換成較長的封包、Delete 沒派送）都會被測試抓到；「單則 gap 不回報」會讓仲裁器卡住（測試逾時）。
+恢復層的植入錯誤（允許緩衝與快照之間留一則洞、`seq == LastSeqNum` 的緩衝訊息重放、套用前不清頻道、不檢查 gap 結尾、
+恢復中再 gap 不提高門檻、忽略 refresh gap、不偵測盤中加入、gap 恢復不記 gap 結尾）也都會被抓到。
 
 ## 合成資料模型（`include/obl/sim/generator.hpp`）
 
@@ -576,5 +599,6 @@ Nasdaq ITCH 熱門 20 檔、模擬封包、≥20 筆的爆量封包 p50（同一
 - [ ] 量測拆解：perf counters（cache miss / branch miss）per event type
 - [x] OMD-C SF decoder + adapter（30/31/32/33/34/50…，訊息層級 A/B 仲裁）
 - [ ] 用真實 OMD-C 錄檔跑 `obl_dump --format omdc`，回答規劃文件 §9 的 R1/R2/R4/R6
-- [ ] OMD-C refresh 頻道（快照＋即時封包緩衝，依 Refresh Complete 的 LastSeqNum 對齊）
+- [x] OMD-C refresh 頻道（快照＋即時封包緩衝，依 Refresh Complete 的 LastSeqNum 對齊）
+- [ ] OMD-C RTS client（小缺口補洞，省下 refresh；每日 1,000 次請求預算）
 - [ ] OMD-C SF 硬體（FPGA）解行情：規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)

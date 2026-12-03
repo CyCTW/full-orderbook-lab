@@ -368,6 +368,15 @@
 
 注意：refresh 中同一價位 Add Order 的順序是否就是排隊優先順序〔待確認〕——只影響軟體的 L3，不影響 MBP。
 
+軟體參考模型（`include/obl/omdc/recovery.hpp` 的 `SnapshotSync`）補上了規格沒寫明、硬體也要照做的兩個判斷：
+
+- **快照可用條件**：`LastSeqNum ≥ 最近一次 gap 的結尾`，且緩衝的第一則序號 ≤ `LastSeqNum + 1`。前者擋住只靠 heartbeat
+  發現、後面沒有任何緩衝訊息的尾端 gap；後者擋住盤中加入時快照比緩衝起點還舊。不符合就略過，等下一份。
+- **作廢**：收集中 refresh 頻道出現 gap → 整份作廢，從下一個 Refresh Complete 重新收集；恢復中即時頻道再出現 gap →
+  清空緩衝、門檻提高到新 gap 的結尾。
+
+硬體版本的狀態機與這兩條規則一致，用同一組測試情境（`tests/test_omdc.cpp` 的 recovery 測試）產生向量。
+
 ### 6.4 其他例外
 
 | 情況 | 處理 |
@@ -463,6 +472,8 @@ SP 的 Aggregate Order Book Update (53) 是交易所算好的 10 個 tick 深度
 
 **進度（2026-12-03）**：`include/obl/omdc/`（messages / decoder / book_adapter / event_recorder / spread_table）、
 `obl_gen --format omdc`、`obl_dump --format omdc`、`obl_bench --format omdc` 與 `tests/test_omdc.cpp` 已完成，
-仲裁器實作了 §4.3 的 hold → gap 語意與 heartbeat gap 偵測。尚未做：refresh 頻道處理（§6.3）、RTS client。
+仲裁器實作了 §4.3 的 hold → gap 語意與 heartbeat gap 偵測。Refresh 恢復（§6.3）已完成：`recovery.hpp` 的
+`SnapshotSync`，`obl_gen --refresh-every` 產生 refresh 頻道，`obl_dump`／`obl_bench` 以 `--refresh R:T` 啟用；
+有掉包＋恢復的簿與無損版本 checksum 相同。尚未做：RTS client（§6.2）。
 `obl_dump --format omdc` 已輸出 R1（存活委託高峰）、R6（新單距最佳價 tick 分佈）、每封包訊息數，以及 R2/R3
 的檢查指標（unknown order、modify 數量增加次數），等真實錄檔。

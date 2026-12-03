@@ -19,8 +19,21 @@
 // message stream differently (random split points, packets spanning A packet
 // boundaries), arrives `skew_ns` later, and both lines can drop packets
 // independently (recoverable from the other line) or together (a real gap).
+//
+// Refresh channel (enable_refresh): every `every` real-time messages the
+// translator takes a snapshot of its own state -- the Security Definitions,
+// then an Add Order per live order (per security, in queue order), then a
+// Refresh Complete whose LastSeqNum is the last real-time sequence number sent.
+// The snapshot is sent gradually, `msgs_per_batch` messages alongside each
+// real-time batch, on its own pair of lines (line ids 2/3) with its own
+// sequence numbers, as the refresh service does. finish() sends two more
+// snapshots after the real-time stream ends so a receiver that is still
+// recovering can complete.
 
+#include <algorithm>
 #include <deque>
+#include <iterator>
+#include <map>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +50,12 @@ struct OmdcLineConfig {
   double drop_a = 0, drop_b = 0;  // per packet, independent
   double drop_both = 0;           // per A packet: its messages are lost on both lines
   std::uint64_t seed = 7;
+  int first_line = 0;             // line ids passed to Out: first_line (A), first_line + 1 (B)
+};
+
+struct OmdcRefreshConfig {
+  std::uint64_t every = 20'000;      // real-time messages between snapshots
+  std::size_t msgs_per_batch = 64;   // refresh messages sent with each real-time batch
 };
 
 struct OmdcLineStats {
@@ -46,7 +65,7 @@ struct OmdcLineStats {
   std::uint64_t lost_messages = 0;  // on neither line (set by finish())
 };
 
-// Out: packet(line, ts_ns, data, len), line 0 = A, 1 = B.
+// Out: packet(line, ts_ns, data, len), line first_line = A, first_line + 1 = B.
 template <class Out>
 class OmdcLines {
  public:
@@ -87,9 +106,12 @@ class OmdcLines {
     for (std::uint32_t s = 1; s < seq_; ++s) st_.lost_messages += s >= sent_.size() || !sent_[s];
     std::uint8_t hb[omdc::kPacketHeaderSize];
     omdc::encode_packet_header(hb, {static_cast<std::uint16_t>(sizeof(hb)), 0, seq_ - 1, last_ts_ + 1'000'000});
-    out_.packet(0, last_ts_ + 1'000'000, hb, sizeof(hb));
-    if (cfg_.line_b) out_.packet(1, last_ts_ + 1'000'000 + cfg_.skew_ns, hb, sizeof(hb));
+    out_.packet(cfg_.first_line, last_ts_ + 1'000'000, hb, sizeof(hb));
+    if (cfg_.line_b) out_.packet(cfg_.first_line + 1, last_ts_ + 1'000'000 + cfg_.skew_ns, hb, sizeof(hb));
   }
+
+  // Stop dropping packets from now on.
+  void stop_drops() { cfg_.drop_a = cfg_.drop_b = cfg_.drop_both = 0; }
 
   std::uint32_t next_seq() const { return seq_; }
   const OmdcLineStats& stats() const { return st_; }
@@ -113,7 +135,7 @@ class OmdcLines {
     }
     omdc::encode_packet_header(buf_.data(), {static_cast<std::uint16_t>(buf_.size()),
                                              static_cast<std::uint8_t>(to - from), seq, ts / 1'000'000 * 1'000'000});
-    out_.packet(line, ts, buf_.data(), buf_.size());
+    out_.packet(cfg_.first_line + line, ts, buf_.data(), buf_.size());
     const std::uint32_t end = seq + static_cast<std::uint32_t>(to - from);
     if (sent_.size() < end) sent_.resize(end + (end >> 1), false);
     for (std::uint32_t s = seq; s < end; ++s) sent_[s] = true;
@@ -168,13 +190,42 @@ class XdpToOmdc : public xdp::NullVisitor {
  public:
   explicit XdpToOmdc(Lines& lines) : lines_(lines) {}
 
+  // Also publish snapshots on `refresh` (a second Lines with its own lines).
+  void enable_refresh(Lines& refresh, OmdcRefreshConfig cfg) {
+    refresh_ = &refresh;
+    rcfg_ = cfg;
+  }
+
   // Feed one XDP packet (as produced by sim::PacketBuilder).
   void packet(std::uint64_t ts, const std::uint8_t* data, std::size_t len) {
     ts_ = ts;
     xdp::decode_messages(data, len, *this, xdp_stats_);
     lines_.send(ts, batch_);
+    since_snapshot_ += batch_.size();
     batch_.clear();
+    if (!refresh_) return;
+    if (snapshot_.empty() && since_snapshot_ >= rcfg_.every) {
+      take_snapshot();
+      since_snapshot_ = 0;
+    }
+    send_refresh(ts + 500, rcfg_.msgs_per_batch);
   }
+
+  // Ends both streams (real-time heartbeat; then, with a refresh channel, the
+  // rest of the current snapshot and two complete ones, sent without drops).
+  void finish() {
+    lines_.finish();
+    if (!refresh_) return;
+    send_refresh(ts_ + 4'000'000, snapshot_.size());
+    refresh_->stop_drops();
+    for (std::uint64_t k = 0; k < 2; ++k) {
+      take_snapshot();
+      send_refresh(ts_ + 5'000'000 + k * 1'000'000, snapshot_.size());
+    }
+    refresh_->finish();
+  }
+
+  std::uint64_t snapshots() const { return snapshots_; }
 
   void on_sequence_reset(const xdp::SequenceNumberReset&) { put(omdc::SequenceReset{1}); }
 
@@ -199,6 +250,7 @@ class XdpToOmdc : public xdp::NullVisitor {
     d.previous_closing_price = px(m.symbol_index, m.prev_close_price);
     d.vcm_flag = d.short_sell_flag = d.cas_flag = d.pos_flag = 'N';
     put(d);
+    secdefs_[m.symbol_index] = batch_.back();
   }
 
   void on_add(const xdp::AddOrder& m) {
@@ -214,6 +266,7 @@ class XdpToOmdc : public xdp::NullVisitor {
     const Live o = it->second;
     if (price == o.price && m.volume > 0 && (m.position_change == 0 || m.volume > o.qty)) {
       put(omdc::ModifyOrder{m.symbol_index, m.order_id, m.volume, omdc::encode_side(o.side), 0});
+      if (m.volume > o.qty) it->second.time = ++clock_;  // the receiver re-queues it
       it->second.qty = m.volume;
     } else {
       del(m.symbol_index, m.order_id);
@@ -261,6 +314,7 @@ class XdpToOmdc : public xdp::NullVisitor {
     Side side;
     std::int32_t price;
     std::uint32_t qty;
+    std::uint64_t time;  // queue priority: orders of a level are queued by this
   };
 
   std::int32_t px(std::uint32_t sym, std::uint64_t raw) const {
@@ -280,7 +334,7 @@ class XdpToOmdc : public xdp::NullVisitor {
   }
 
   void add(std::uint32_t sym, OrderId id, Side side, std::int32_t price, std::uint32_t qty) {
-    live_[{sym, id}] = {side, price, qty};
+    live_[{sym, id}] = {side, price, qty, ++clock_};
     put(omdc::AddOrder{sym, id, price, qty, omdc::encode_side(side), '2', 0});
   }
 
@@ -291,7 +345,50 @@ class XdpToOmdc : public xdp::NullVisitor {
     live_.erase(it);
   }
 
+  // Snapshot of the current state, consistent with the last real-time message sent.
+  void take_snapshot() {
+    ++snapshots_;
+    for (const auto& [sym, bytes] : secdefs_) snapshot_.push_back(bytes);
+    struct Item {
+      std::uint32_t sym;
+      std::uint64_t time;
+      OrderId id;
+      Live o;
+    };
+    std::vector<Item> items;
+    items.reserve(live_.size());
+    for (const auto& [k, o] : live_) items.push_back({k.sym, o.time, k.id, o});
+    std::sort(items.begin(), items.end(),
+              [](const Item& a, const Item& b) { return a.sym != b.sym ? a.sym < b.sym : a.time < b.time; });
+    std::uint8_t tmp[omdc::kAddOrderSize];
+    for (const Item& i : items) {
+      const std::size_t n = omdc::encode(
+          tmp, omdc::AddOrder{i.sym, i.id, i.o.price, i.o.qty, omdc::encode_side(i.o.side), '2', 0});
+      snapshot_.emplace_back(tmp, tmp + n);
+    }
+    std::uint8_t rc[omdc::kRefreshCompleteSize];
+    const std::size_t n = omdc::encode(rc, omdc::RefreshComplete{lines_.next_seq() - 1});
+    snapshot_.emplace_back(rc, rc + n);
+  }
+
+  void send_refresh(std::uint64_t ts, std::size_t n) {
+    n = std::min(n, snapshot_.size());
+    if (n == 0) return;
+    chunk_.assign(std::make_move_iterator(snapshot_.begin()),
+                  std::make_move_iterator(snapshot_.begin() + static_cast<std::ptrdiff_t>(n)));
+    snapshot_.erase(snapshot_.begin(), snapshot_.begin() + static_cast<std::ptrdiff_t>(n));
+    refresh_->send(ts, chunk_);
+  }
+
   Lines& lines_;
+  Lines* refresh_ = nullptr;
+  OmdcRefreshConfig rcfg_;
+  std::uint64_t since_snapshot_ = 0;
+  std::uint64_t snapshots_ = 0;
+  std::uint64_t clock_ = 0;
+  std::map<std::uint32_t, std::vector<std::uint8_t>> secdefs_;
+  std::deque<std::vector<std::uint8_t>> snapshot_;  // queued refresh messages
+  std::vector<std::vector<std::uint8_t>> chunk_;
   std::vector<std::vector<std::uint8_t>> batch_;
   std::unordered_map<Key, Live, KeyHash> live_;
   std::unordered_map<std::uint32_t, int> scale_;

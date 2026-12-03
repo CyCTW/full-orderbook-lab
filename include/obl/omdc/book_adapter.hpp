@@ -12,7 +12,8 @@
 //   * Trade (50) has no OrderId and does not touch the book; the resulting book
 //     changes arrive as Modify / Delete Order. `trades` is counted only.
 //   * Sequence Reset clears every security seen on that channel; DR Signal 1
-//     clears everything.
+//     clears everything. Under SnapshotSync (recovery.hpp) on_channel_clear
+//     clears the channel's books before a refresh snapshot is replayed.
 //
 // The adapter also keeps the security reference data and checks a few feed
 // invariants (side on Modify/Delete matches the resting order, prices on the
@@ -66,6 +67,8 @@ struct AdapterStats {
   std::uint64_t channel_clears = 0;   // Sequence Reset
   std::uint64_t dr_clears = 0;
   std::uint64_t gaps = 0;
+  std::uint64_t recoveries = 0;       // channel went into refresh recovery (SnapshotSync)
+  std::uint64_t recovery_clears = 0;  // channel cleared before a snapshot was applied
 };
 
 template <class Book>
@@ -125,13 +128,20 @@ class BookAdapter : public NullVisitor {
 
   void on_sequence_reset(const MsgContext& c, const SequenceReset&) {
     ++st_.channel_clears;
-    for (SymbolId s = 0; s < kMaxSymbols; ++s)
-      if (channel_of_[s] == c.channel) {
-        book_.clear_symbol(s);
-        channel_of_[s] = kNoChannel;
-      }
+    clear_channel(c.channel);
     for (auto& s : securities_)
       if (s.defined && s.channel == c.channel) s = SecurityInfo{};
+  }
+
+  // Recovery (SnapshotSync) is about to replay a refresh snapshot of `channel`:
+  // drop its order books. Reference data stays; the snapshot re-sends it.
+  void on_channel_clear(std::uint32_t channel) {
+    ++st_.recovery_clears;
+    clear_channel(channel);
+  }
+
+  void on_channel_state(std::uint32_t, bool live) {
+    if (!live) ++st_.recoveries;
   }
 
   void on_disaster_recovery(const MsgContext&, const DisasterRecoverySignal& m) {
@@ -158,6 +168,14 @@ class BookAdapter : public NullVisitor {
 
  private:
   static constexpr std::uint32_t kNoChannel = 0xFFFFFFFFu;
+
+  void clear_channel(std::uint32_t channel) {
+    for (SymbolId s = 0; s < kMaxSymbols; ++s)
+      if (channel_of_[s] == channel) {
+        book_.clear_symbol(s);
+        channel_of_[s] = kNoChannel;
+      }
+  }
 
   void touch(const MsgContext& c, SymbolId sym) {
     if (sym < kMaxSymbols) channel_of_[sym] = c.channel;

@@ -29,7 +29,8 @@ struct Printer : NullVisitor {
   bool take(const MsgContext& c) {
     if (remaining == 0) return false;
     --remaining;
-    std::printf("ch%-3u L%u seq %-10u ", c.channel, c.line, c.seq);
+    const char* src = c.source == Source::Snapshot ? "snap" : c.source == Source::Buffered ? "buf " : "    ";
+    std::printf("ch%-3u L%u seq %-10u %s ", c.channel, c.line, c.seq, src);
     return true;
   }
   static char side(Side s) { return s == Side::Buy ? 'B' : 'S'; }
@@ -94,6 +95,12 @@ struct Printer : NullVisitor {
   }
   void on_gap(std::uint32_t ch, std::uint32_t first, std::uint32_t last, GapCause) {
     if (remaining) std::printf("ch%-3u GAP %u..%u (%u msgs)\n", ch, first, last, last - first + 1);
+  }
+  void on_channel_state(std::uint32_t ch, bool live) {
+    if (remaining) std::printf("ch%-3u %s\n", ch, live ? "LIVE (snapshot applied)" : "RECOVERING (waiting for a snapshot)");
+  }
+  void on_channel_clear(std::uint32_t ch) {
+    if (remaining) std::printf("ch%-3u CLEAR (snapshot follows)\n", ch);
   }
 };
 
@@ -165,7 +172,9 @@ struct Profiler : BookAdapter<Book> {
   void on_add(const MsgContext& c, const AddOrder& m) {
     const auto* sb = b.book(m.security_code);
     const book::Level* best = !sb ? nullptr : (m.side() == Side::Buy ? sb->bids.best() : sb->asks.best());
-    if (!best || m.price == 0) {
+    if (c.source == Source::Snapshot) {
+      // snapshot replay: not a new order, keep it out of the distance histogram
+    } else if (!best || m.price == 0) {
       ++no_best;
     } else if (const auto d0 = ticks_between(m.security_code, static_cast<std::int32_t>(best->price), m.price)) {
       const long d = m.side() == Side::Buy ? *d0 : -*d0;  // > 0: behind the best
@@ -240,9 +249,11 @@ inline int dump_omdc(const Args& args, const FeedOptions& opt, const pcap::Captu
   Book book;
   Profiler prof(book, cfg, args.u64("profile", 0));
   OmdcChannels channels;
-  const auto st = decode_capture_omdc(cap, opt, prof, &channels);
+  RecoveryStats rec;
+  const auto st = decode_capture_omdc(cap, opt, prof, &channels, &rec);
   if (args.has("profile")) prof.print_hist();
   print_decode_stats(st);
+  if (!opt.refresh.empty()) print_recovery_stats(rec);
   print_packet_sizes(cap, opt);
 
   std::printf("\nchannels (stream key -> lines, messages lost):\n");
@@ -253,10 +264,18 @@ inline int dump_omdc(const Args& args, const FeedOptions& opt, const pcap::Captu
       std::printf("  ch%-3zu %u.%u.%u.%u:%u  lines %u  lost %llu\n", i, unsigned(key >> 40) & 255,
                   unsigned(key >> 32) & 255, unsigned(key >> 24) & 255, unsigned(key >> 16) & 255,
                   unsigned(key & 0xFFFF), channels.line_count[i], static_cast<unsigned long long>(lost));
-    else
-      std::printf("  ch%-3zu port %-6llu lines %u  lost %llu\n", i, static_cast<unsigned long long>(key),
-                  channels.line_count[i], static_cast<unsigned long long>(lost));
+    else {
+      const char* role = "";
+      for (const auto& [r, rt] : opt.refresh)
+        if (key == r) role = "  (refresh channel; its losses are in the recovery line above)";
+      std::printf("  ch%-3zu port %-6llu lines %u  lost %llu%s\n", i, static_cast<unsigned long long>(key),
+                  channels.line_count[i], static_cast<unsigned long long>(lost), role);
+    }
   }
+  if (opt.refresh.empty() && st.by_type[kRefreshComplete])
+    std::puts("  note: the capture carries Refresh Complete messages, i.e. refresh channels, which are being\n"
+              "        decoded as real-time channels here (their snapshots re-add live orders: duplicate adds).\n"
+              "        Pass --refresh REFRESH_PORT:REALTIME_PORT, or --port to select the real-time channel only.");
 
   std::puts("\nmessage types:");
   for (unsigned t = 0; t < st.by_type.size(); ++t)
@@ -279,7 +298,8 @@ inline int dump_omdc(const Args& args, const FeedOptions& opt, const pcap::Captu
               book.order_count(), prof.peak_orders, u(bs.unknown_order), u(bs.duplicate_add), u(bs.level_missing));
   if (bs.unknown_order)
     std::puts("  note: unknown-order refs are expected when a capture starts mid-session or after a gap\n"
-              "        (no refresh replay); otherwise they indicate a decoding or semantics problem");
+              "        without refresh recovery (--refresh R:T); otherwise they indicate a decoding or\n"
+              "        semantics problem");
 
   std::size_t crossed = 0, locked = 0;
   struct Row {

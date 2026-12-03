@@ -8,7 +8,10 @@
 //
 // HKEX OMD-C Securities FullTick:
 //   obl_dump --format omdc FILE.pcap[.gz]... [--port P] [--key-by-group] [--hold-us 1000]
+//            [--refresh REFRESH_PORT:REALTIME_PORT[,...]]
 //            [--print N] [--top K] [--profile EVERY_N_MSGS] [--spread-file F] [--no-odd-lot]
+//     --refresh   follow those refresh channels and rebuild a real-time channel from a
+//                 snapshot after a late join or a gap (spec 4.4)
 
 #include <algorithm>
 #include <cinttypes>
@@ -150,7 +153,7 @@ int main(int argc, char** argv) {
     std::puts("usage: obl_dump FILE.pcap[.gz]... [--port P] [--key-by-group] [--print N] [--top K]\n"
               "                [--profile N [--cent UNITS]]\n"
               "       obl_dump --format omdc FILE.pcap[.gz]... [--port P] [--key-by-group] [--hold-us US]\n"
-              "                [--print N] [--top K] [--profile N] [--spread-file F] [--no-odd-lot]");
+              "                [--refresh R:T[,...]] [--print N] [--top K] [--profile N] [--spread-file F] [--no-odd-lot]");
     return 1;
   }
   const tools::FeedOptions opt(args);

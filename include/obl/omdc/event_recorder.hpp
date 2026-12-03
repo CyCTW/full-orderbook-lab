@@ -56,16 +56,8 @@ class EventRecorder : public NullVisitor {
     remove(m.security_code + kOddLotOffset, m.order_id);
   }
 
-  void on_sequence_reset(const MsgContext& c, const SequenceReset&) {
-    for (auto it = channel_of_.begin(); it != channel_of_.end();) {
-      if (it->second == c.channel) {
-        clear(it->first);
-        it = channel_of_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
+  void on_sequence_reset(const MsgContext& c, const SequenceReset&) { clear_channel(c.channel); }
+  void on_channel_clear(std::uint32_t channel) { clear_channel(channel); }
   void on_disaster_recovery(const MsgContext&, const DisasterRecoverySignal& m) {
     if (m.dr_status != 1) return;
     for (const auto& [sym, ch] : channel_of_) clear(sym);
@@ -73,7 +65,18 @@ class EventRecorder : public NullVisitor {
   }
 
  private:
-  // Channel of each symbol, for Sequence Reset handling.
+  void clear_channel(std::uint32_t channel) {
+    for (auto it = channel_of_.begin(); it != channel_of_.end();) {
+      if (it->second == channel) {
+        clear(it->first);
+        it = channel_of_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  // Channel of each symbol, for Sequence Reset / recovery handling.
   void note_channel(const MsgContext& c, SymbolId sym) { channel_of_[sym] = c.channel; }
 
   struct Key {

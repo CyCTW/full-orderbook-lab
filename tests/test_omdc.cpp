@@ -14,6 +14,7 @@
 #include "obl/book/variants.hpp"
 #include "obl/omdc/book_adapter.hpp"
 #include "obl/omdc/event_recorder.hpp"
+#include "obl/omdc/recovery.hpp"
 #include "obl/xdp/event_recorder.hpp"
 
 using namespace obl;
@@ -727,6 +728,168 @@ void test_adapter() {
   CHECK_EQ(book.order_count(), 0u);
 }
 
+// ---------------------------------------------------------------- refresh recovery
+
+struct RecoveryRec : NullVisitor {
+  std::vector<std::string> log;
+  void on_add(const MsgContext& c, const AddOrder& m) {
+    const char* tag = c.source == Source::Snapshot ? "S" : c.source == Source::Buffered ? "B" : "R";
+    log.push_back(tag + std::to_string(c.source == Source::Snapshot ? m.order_id : c.seq));
+  }
+  void on_channel_clear(std::uint32_t ch) { log.push_back("clear" + std::to_string(ch)); }
+  void on_channel_state(std::uint32_t ch, bool live) { log.push_back((live ? "up" : "down") + std::to_string(ch)); }
+  void on_gap(std::uint32_t, std::uint32_t first, std::uint32_t last, GapCause) {
+    log.push_back("g" + std::to_string(first) + "-" + std::to_string(last));
+  }
+};
+
+std::vector<std::uint8_t> refresh_packet(std::uint32_t seq, std::vector<OrderId> ids, std::int64_t last_seq = -1) {
+  Pkt p;
+  for (const OrderId id : ids) p.add(AddOrder{1, id, 1000, 100, 0, '2', 0});
+  if (last_seq >= 0) p.add(RefreshComplete{static_cast<std::uint32_t>(last_seq)});
+  return p.finish(seq);
+}
+
+void test_recovery_late_join() {
+  RecoveryRec rec;
+  SnapshotSync<RecoveryRec> sync(rec);
+  sync.add_refresh_channel(1, 0);
+  Arbiter arb;
+  const auto rt = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb.on_datagram(0, 0, t, b.data(), b.size(), sync); };
+  const auto rf = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb.on_datagram(1, 0, t, b.data(), b.size(), sync); };
+
+  rt(1, seq_packet(10, 3));                // joined mid-stream: 10..12 buffered
+  CHECK(!sync.is_live(0));
+  rf(2, refresh_packet(1, {}, 5));         // first Refresh Complete: start collecting
+  rf(3, refresh_packet(2, {100, 101}));
+  rf(4, refresh_packet(4, {}, 8));         // synced to 8 but buffer starts at 10: hole at 9, skip
+  rt(5, seq_packet(13, 2));
+  rf(6, refresh_packet(5, {200}));
+  rf(7, refresh_packet(6, {}, 11));        // synced to 11: drop 10..11, replay 12..14
+  CHECK(sync.is_live(0));
+  rt(8, seq_packet(15, 1));
+  rf(9, refresh_packet(7, {300}, 15));     // live: ignored
+  sync.finish();
+
+  const std::vector<std::string> want = {"down0", "clear0", "S200", "B12", "B13", "B14", "up0", "R15"};
+  CHECK(rec.log == want);
+  const RecoveryStats& st = sync.stats();
+  CHECK_EQ(st.recoveries_late_join, 1u);
+  CHECK_EQ(st.snapshots_complete, 2u);
+  CHECK_EQ(st.snapshots_too_old, 1u);
+  CHECK_EQ(st.snapshot_messages, 1u);
+  CHECK_EQ(st.buffered_discarded, 2u);
+  CHECK_EQ(st.buffered_applied, 3u);
+  CHECK_EQ(st.recovered, 1u);
+  CHECK_EQ(st.refresh_ignored, 2u);
+  CHECK_EQ(st.still_recovering, 0u);
+}
+
+void test_recovery_gaps() {
+  RecoveryRec rec;
+  SnapshotSync<RecoveryRec> sync(rec);
+  sync.add_refresh_channel(1, 0);
+  ArbiterConfig cfg;
+  cfg.hold_ns = 100;
+  Arbiter arb(cfg);
+  const auto rt = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb.on_datagram(0, 0, t, b.data(), b.size(), sync); };
+  const auto rf = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb.on_datagram(1, 0, t, b.data(), b.size(), sync); };
+
+  rt(0, Pkt().add(SequenceReset{1}).add(AddOrder{1, 2, 1000, 100, 0, '2', 0}).finish(1));  // start of day: live
+  rt(1, seq_packet(3, 2));
+  rf(2, refresh_packet(1, {}, 3));         // live: ignored
+  rt(10, seq_packet(6, 1));                // 5 missing: held
+  arb.advance(200, sync);                  // gap 5-5 declared -> recovery (needs LastSeqNum >= 5), 6 buffered
+  CHECK(!sync.is_live(0));
+  rf(210, refresh_packet(2, {}, 3));       // Refresh Complete: start collecting
+  rf(211, refresh_packet(3, {300}));
+  rf(212, refresh_packet(5, {}, 6));       // refresh 4 missing: held
+  arb.advance(400, sync);                  // refresh gap: the snapshot is broken; 5's Refresh Complete restarts collecting
+  rf(410, refresh_packet(6, {400}, 4));    // synced to 4 < 5: too old
+  rf(411, refresh_packet(8, {500}));
+  rf(412, refresh_packet(9, {}, 6));       // synced to 6: apply, buffered 6 already covered
+  CHECK(sync.is_live(0));
+  rt(413, seq_packet(7, 1));
+  rt(414, Pkt().add(DisasterRecoverySignal{2}).finish(8));  // DR completed: rebuild from refresh
+  CHECK(!sync.is_live(0));
+  rt(415, seq_packet(9, 1));               // buffered
+  rf(416, refresh_packet(10, {}, 8));
+  rf(417, refresh_packet(11, {600}, 9));   // synced to 9: replay nothing
+  rt(418, seq_packet(10, 1));
+  sync.finish();
+
+  const std::vector<std::string> want = {"R2",    "R3",   "R4",   "g5-5", "down0", "clear0", "S500", "up0",
+                                         "R7",    "down0", "clear0", "S600", "up0",  "R10"};
+  CHECK(rec.log == want);
+  const RecoveryStats& st = sync.stats();
+  CHECK_EQ(st.recoveries_gap, 1u);
+  CHECK_EQ(st.recoveries_dr, 1u);
+  CHECK_EQ(st.snapshots_broken, 1u);
+  CHECK_EQ(st.snapshots_too_old, 1u);
+  CHECK_EQ(st.buffered_discarded, 2u);
+  CHECK_EQ(st.buffered_applied, 0u);
+  CHECK_EQ(st.recovered, 2u);
+  CHECK_EQ(st.still_recovering, 0u);
+
+  // A gap while recovering voids the buffer and raises the bar for the snapshot.
+  RecoveryRec rec2;
+  SnapshotSync<RecoveryRec> sync2(rec2);
+  sync2.add_refresh_channel(1, 0);
+  Arbiter arb2(cfg);
+  const auto rt2 = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb2.on_datagram(0, 0, t, b.data(), b.size(), sync2); };
+  const auto rf2 = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb2.on_datagram(1, 0, t, b.data(), b.size(), sync2); };
+  rt2(0, seq_packet(20, 2));               // late join: 20, 21 buffered
+  rt2(1, heartbeat(23));                   // 22..23 missing, nothing after them buffered
+  arb2.advance(500, sync2);                // gap -> buffer (20, 21) dropped; the snapshot must reach 23
+  rf2(501, refresh_packet(1, {}, 0));
+  rf2(502, refresh_packet(2, {700}, 22));  // too old (would lose 23)
+  rf2(503, refresh_packet(4, {800}, 23));  // apply
+  rt2(504, seq_packet(24, 1));
+  sync2.finish();
+  const std::vector<std::string> want2 = {"down0", "g22-23", "clear0", "S800", "up0", "R24"};
+  CHECK(rec2.log == want2);
+  CHECK_EQ(sync2.stats().buffered_discarded, 2u);
+  CHECK_EQ(sync2.stats().snapshots_too_old, 1u);
+
+  // Tail gap on a live channel, found by a heartbeat: nothing is buffered, so
+  // only the gap's end tells a stale snapshot apart.
+  RecoveryRec rec5;
+  SnapshotSync<RecoveryRec> sync5(rec5);
+  sync5.add_refresh_channel(1, 0);
+  Arbiter arb5(cfg);
+  const auto rt5 = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb5.on_datagram(0, 0, t, b.data(), b.size(), sync5); };
+  const auto rf5 = [&](std::uint64_t t, const std::vector<std::uint8_t>& b) { arb5.on_datagram(1, 0, t, b.data(), b.size(), sync5); };
+  rt5(0, Pkt().add(SequenceReset{1}).add(AddOrder{1, 2, 1000, 100, 0, '2', 0}).finish(1));
+  rt5(1, heartbeat(4));                    // 3..4 missing
+  arb5.advance(500, sync5);
+  rf5(501, refresh_packet(1, {}, 0));
+  rf5(502, refresh_packet(2, {900}, 3));   // too old (would lose 4)
+  rf5(503, refresh_packet(4, {901}, 4));   // apply
+  sync5.finish();
+  const std::vector<std::string> want5 = {"R2", "g3-4", "down0", "clear0", "S901", "up0"};
+  CHECK(rec5.log == want5);
+  CHECK_EQ(sync5.stats().snapshots_too_old, 1u);
+
+  // Never recovered: reported by finish().
+  RecoveryRec rec3;
+  SnapshotSync<RecoveryRec> sync3(rec3);
+  sync3.add_refresh_channel(1, 0);
+  Arbiter arb3;
+  const auto b = seq_packet(50, 4);
+  arb3.on_datagram(0, 0, 0, b.data(), b.size(), sync3);
+  sync3.finish();
+  CHECK_EQ(sync3.stats().still_recovering, 1u);
+  CHECK_EQ(sync3.stats().pending_at_end, 4u);
+
+  // Without a refresh mapping everything passes straight through.
+  RecoveryRec rec4;
+  SnapshotSync<RecoveryRec> sync4(rec4);
+  Arbiter arb4;
+  arb4.on_datagram(0, 0, 0, b.data(), b.size(), sync4);
+  const std::vector<std::string> want4 = {"R50", "R51", "R52", "R53"};
+  CHECK(rec4.log == want4);
+}
+
 // ---------------------------------------------------------------- end to end
 
 struct CaptureOut {
@@ -841,6 +1004,114 @@ void test_translation_equivalence() {
   }
 }
 
+// Real-time (lines 0/1) plus refresh (lines 2/3) through one Arbiter and
+// SnapshotSync: a receiver that joins late, or loses messages on both lines,
+// must end with exactly the lossless book (queue order included).
+void test_recovery_end_to_end() {
+  sim::GenConfig cfg;
+  cfg.symbols = 30;
+  cfg.messages = 120'000;
+  cfg.target_orders = 300;
+  cfg.symbol_clear_prob = 0.0005;
+  cfg.seed = 1234;
+  XdpCapture xdp_cap;
+  {
+    sim::PacketBuilder<XdpCapture> pb(xdp_cap, cfg.max_msgs_per_packet, cfg.seed);
+    sim::FlowGenerator<sim::PacketBuilder<XdpCapture>> gen(cfg, pb);
+    gen.run();
+  }
+  using Book = book::MapStdBook;
+  AdapterConfig acfg_books;
+  acfg_books.odd_lot = false;
+
+  // 0: lossless, from the start (reference); 1: joins at 40% of the session;
+  // 2: real-time gaps; 3: real-time gaps and a lossy refresh channel.
+  std::uint64_t ref_checksum = 0;
+  for (const int scenario : {0, 1, 2, 3}) {
+    tools::OmdcLineConfig lc;
+    lc.line_b = true;
+    lc.drop_a = 0.01;
+    lc.drop_both = scenario >= 2 ? 0.001 : 0;
+    lc.seed = 11 + scenario;
+    tools::OmdcLineConfig rc = lc;
+    rc.first_line = 2;
+    rc.drop_both = scenario == 3 ? 0.02 : 0;
+    rc.seed = 101 + scenario;
+    CaptureOut out;
+    tools::OmdcLines<CaptureOut> lines(out, lc), refresh(out, rc);
+    tools::XdpToOmdc<tools::OmdcLines<CaptureOut>> tr(lines);
+    tools::OmdcRefreshConfig rcfg;
+    rcfg.every = 4'000;
+    rcfg.msgs_per_batch = 40;
+    tr.enable_refresh(refresh, rcfg);
+    for (const auto& [ts, b] : xdp_cap.packets) tr.packet(ts, b.data(), b.size());
+    tr.finish();
+    CHECK(tr.snapshots() > 10);
+    std::stable_sort(out.packets.begin(), out.packets.end(),
+                     [](const CaptureOut::P& a, const CaptureOut::P& b) { return a.ts < b.ts; });
+    const std::uint64_t join_ts = scenario == 1 ? out.packets[out.packets.size() * 2 / 5].ts : 0;
+
+    ArbiterConfig acfg;
+    acfg.hold_ns = 50'000;
+    Book book;
+    BookAdapter<Book> ad(book, acfg_books);
+    SnapshotSync<BookAdapter<Book>> sync(ad);
+    sync.add_refresh_channel(1, 0);
+    std::vector<book::Event> ev;
+    EventRecorder rec(ev, acfg_books);
+    SnapshotSync<EventRecorder> sync_ev(rec);
+    sync_ev.add_refresh_channel(1, 0);
+    Arbiter arb(acfg), arb_ev(acfg);
+    for (const auto& p : out.packets) {
+      if (p.ts < join_ts) continue;
+      const std::uint32_t ch = p.line < 2 ? 0 : 1;
+      const auto line = static_cast<std::uint8_t>(p.line % 2);
+      arb.on_datagram(ch, line, p.ts, p.bytes.data(), p.bytes.size(), sync);
+      arb_ev.on_datagram(ch, line, p.ts, p.bytes.data(), p.bytes.size(), sync_ev);
+    }
+    arb.finish(sync);
+    arb_ev.finish(sync_ev);
+    sync.finish();
+    const RecoveryStats& st = sync.stats();
+    Book replay;
+    for (const auto& e : ev) book::apply(replay, e);
+
+    CHECK_EQ(st.still_recovering, 0u);
+    CHECK_EQ(book.stats().duplicate_add, 0u);
+    CHECK_EQ(ad.stats().side_mismatch, 0u);
+    CHECK_EQ(replay.checksum(), book.checksum());
+    if (scenario == 0) {
+      ref_checksum = book.checksum();
+      CHECK(book.order_count() > 1000);
+      CHECK_EQ(st.recovered, 0u);
+      CHECK_EQ(book.stats().unknown_order, 0u);
+      CHECK(st.refresh_ignored > 0);
+      continue;
+    }
+    CHECK_EQ(book.checksum(), ref_checksum);
+    CHECK(st.recovered > 0);
+    CHECK(st.snapshot_messages > 0);
+    if (scenario == 1) {
+      CHECK_EQ(st.recoveries_late_join, 1u);
+      CHECK_EQ(st.recovered, 1u);
+      CHECK_EQ(book.stats().unknown_order, 0u);
+      CHECK(st.buffered_applied > 0);
+    } else {
+      CHECK(arb.stats().gaps > 0);
+      CHECK_EQ(st.recoveries_gap, st.recovered);
+    }
+    if (scenario == 3) CHECK(st.snapshots_broken > 0);
+    std::printf("  recovery scenario %d: recovered %llu, snapshots complete %llu (too old %llu, broken %llu), "
+                "buffered applied %llu / discarded %llu\n",
+                scenario, static_cast<unsigned long long>(st.recovered),
+                static_cast<unsigned long long>(st.snapshots_complete),
+                static_cast<unsigned long long>(st.snapshots_too_old),
+                static_cast<unsigned long long>(st.snapshots_broken),
+                static_cast<unsigned long long>(st.buffered_applied),
+                static_cast<unsigned long long>(st.buffered_discarded));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -856,5 +1127,8 @@ int main() {
   test_spread_table();
   test_adapter();
   test_translation_equivalence();
+  test_recovery_late_join();
+  test_recovery_gaps();
+  test_recovery_end_to_end();
   return test_result("test_omdc");
 }

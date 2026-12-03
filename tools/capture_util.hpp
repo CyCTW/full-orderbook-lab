@@ -6,10 +6,12 @@
 #include <string>
 #include <vector>
 
-#include "args.hpp"
 #include <unordered_map>
+#include <utility>
 
+#include "args.hpp"
 #include "obl/omdc/decoder.hpp"
+#include "obl/omdc/recovery.hpp"
 #include "obl/pcap/pcap.hpp"
 #include "obl/xdp/decoder.hpp"
 #include "obl/xdp/event_recorder.hpp"
@@ -24,6 +26,9 @@ struct FeedOptions {
   bool key_by_group = false;  // sequence-track per group:port instead of per port
   xdp::TickPolicy tick = xdp::TickPolicy::Cent;
   std::uint64_t hold_ns = 1'000'000;  // OMD-C: how long a hole waits for the other line
+  // OMD-C: refresh port -> real-time port (--refresh 51100:51000[,R:T...]); enables
+  // snapshot recovery (omdc::SnapshotSync) for those real-time channels.
+  std::vector<std::pair<std::uint16_t, std::uint16_t>> refresh;
 
   explicit FeedOptions(const Args& a) {
     format = a.str("format", "xdp") == "omdc" ? Format::Omdc : Format::Xdp;
@@ -32,9 +37,26 @@ struct FeedOptions {
     const std::string t = a.str("tick", "cent");
     tick = t == "mpv" ? xdp::TickPolicy::Mpv : t == "none" ? xdp::TickPolicy::None : xdp::TickPolicy::Cent;
     hold_ns = static_cast<std::uint64_t>(a.num("hold-us", 1000) * 1000);
+    const std::string r = a.str("refresh", "");
+    for (std::size_t pos = 0; pos < r.size();) {
+      const std::size_t end = std::min(r.find(',', pos), r.size());
+      const std::string item = r.substr(pos, end - pos);
+      const std::size_t colon = item.find(':');
+      if (colon == std::string::npos) throw std::runtime_error("--refresh expects REFRESH_PORT:REALTIME_PORT[,...]");
+      refresh.emplace_back(static_cast<std::uint16_t>(std::stoul(item.substr(0, colon))),
+                           static_cast<std::uint16_t>(std::stoul(item.substr(colon + 1))));
+      pos = end + 1;
+    }
+    if (!refresh.empty() && key_by_group) throw std::runtime_error("--refresh maps ports; not with --key-by-group");
   }
 
-  bool accept(const pcap::Datagram& d) const { return port < 0 || d.dst_port == port; }
+  // --port P also lets through the refresh port mapped to P.
+  bool accept(const pcap::Datagram& d) const {
+    if (port < 0 || d.dst_port == port) return true;
+    for (const auto& [r, rt] : refresh)
+      if (d.dst_port == r && rt == port) return true;
+    return false;
+  }
 };
 
 // Loads one or more captures and concatenates them in the given order
@@ -104,21 +126,51 @@ struct OmdcChannels {
   }
 };
 
+// With opt.refresh set, the visitor sits behind omdc::SnapshotSync: refresh
+// channels are arbitrated like the others and replayed into the visitor when
+// a real-time channel is joined late or has a gap (recovery stats -> recovery_out).
 template <class Visitor>
 omdc::DecodeStats decode_capture_omdc(const pcap::Capture& cap, const FeedOptions& opt, Visitor& v,
-                                      OmdcChannels* channels_out = nullptr) {
+                                      OmdcChannels* channels_out = nullptr,
+                                      omdc::RecoveryStats* recovery_out = nullptr) {
   omdc::ArbiterConfig cfg;
   cfg.hold_ns = opt.hold_ns;
   omdc::Arbiter arb(cfg);
   OmdcChannels channels;
-  for (const auto& d : cap.datagrams) {
-    if (!opt.accept(d)) continue;
-    const std::uint32_t ch = channels.channel(d.stream_key(opt.key_by_group));
-    arb.on_datagram(ch, channels.line(ch, d.dst_ip), d.ts_ns, cap.payload(d), d.length, v);
+  const auto run = [&](auto& visitor) {
+    for (const auto& d : cap.datagrams) {
+      if (!opt.accept(d)) continue;
+      const std::uint32_t ch = channels.channel(d.stream_key(opt.key_by_group));
+      arb.on_datagram(ch, channels.line(ch, d.dst_ip), d.ts_ns, cap.payload(d), d.length, visitor);
+    }
+    arb.finish(visitor);
+  };
+  if (opt.refresh.empty()) {
+    run(v);
+  } else {
+    omdc::SnapshotSync<Visitor> sync(v);
+    for (const auto& [r, rt] : opt.refresh) sync.add_refresh_channel(channels.channel(r), channels.channel(rt));
+    run(sync);
+    sync.finish();
+    if (recovery_out) *recovery_out = sync.stats();
   }
-  arb.finish(v);
   if (channels_out) *channels_out = std::move(channels);
   return arb.stats();
+}
+
+inline void print_recovery_stats(const omdc::RecoveryStats& st) {
+  const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+  std::printf("refresh recovery: started %llu (late join %llu, gap %llu, DR %llu, reset %llu), recovered %llu, "
+              "still recovering at end %llu (%llu msgs buffered)\n",
+              u(st.recoveries_late_join + st.recoveries_gap + st.recoveries_dr + st.recoveries_reset),
+              u(st.recoveries_late_join), u(st.recoveries_gap), u(st.recoveries_dr), u(st.recoveries_reset),
+              u(st.recovered), u(st.still_recovering), u(st.pending_at_end));
+  std::printf("  snapshots complete %llu (too old %llu), broken by refresh gaps %llu (%llu refresh msgs lost); "
+              "snapshot msgs applied %llu; buffered applied %llu / discarded %llu, buffer restarts %llu, "
+              "refresh msgs ignored while live %llu\n",
+              u(st.snapshots_complete), u(st.snapshots_too_old), u(st.snapshots_broken), u(st.refresh_gap_messages),
+              u(st.snapshot_messages),
+              u(st.buffered_applied), u(st.buffered_discarded), u(st.buffer_restarts), u(st.refresh_ignored));
 }
 
 inline void print_decode_stats(const omdc::DecodeStats& st) {
