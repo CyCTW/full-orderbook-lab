@@ -5,12 +5,17 @@
 //
 // Use this first on a real NYSE sample: message-type counts, short messages
 // and "unknown order" counts quickly reveal a layout/version mismatch.
+//
+// HKEX OMD-C Securities FullTick:
+//   obl_dump --format omdc FILE.pcap[.gz]... [--port P] [--key-by-group] [--hold-us 1000]
+//            [--print N] [--top K] [--profile EVERY_N_MSGS] [--spread-file F] [--no-odd-lot]
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 
 #include "capture_util.hpp"
+#include "dump_omdc.hpp"
 #include "obl/book/variants.hpp"
 #include "obl/xdp/book_adapter.hpp"
 
@@ -143,11 +148,14 @@ int main(int argc, char** argv) {
   tools::Args args(argc, argv);
   if (args.positional().empty()) {
     std::puts("usage: obl_dump FILE.pcap[.gz]... [--port P] [--key-by-group] [--print N] [--top K]\n"
-              "                [--profile N [--cent UNITS]]");
+              "                [--profile N [--cent UNITS]]\n"
+              "       obl_dump --format omdc FILE.pcap[.gz]... [--port P] [--key-by-group] [--hold-us US]\n"
+              "                [--print N] [--top K] [--profile N] [--spread-file F] [--no-odd-lot]");
     return 1;
   }
   const tools::FeedOptions opt(args);
   const pcap::Capture cap = tools::load_capture(args.positional());
+  if (opt.format == tools::Format::Omdc) return tools::dump_omdc(args, opt, cap);
 
   if (const auto n = args.u64("print", 0)) {
     Printer p(n);

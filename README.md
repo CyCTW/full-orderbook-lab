@@ -17,7 +17,7 @@ XDP 與 OMD-C 對照：
 | 封包標頭 | PktSize, MsgCount, SeqNum, SendTime | PktSize, DeliveryFlag, NumberMsgs, SeqNum, SendTime(s+ns)，16 bytes |
 | 訊息標頭 | MsgSize u16, MsgType u16 | MsgSize u16, MsgType u16 |
 | Add / Modify / Delete | 30 / 31 / 32 | 100 / 101 / 102 |
-| 成交 | Trade (50) | Order Execution (103)，另有 Replace (104) |
+| 成交 | Trade (50)，不帶 OrderId；簿的變化另以 Modify/Delete 送出 | Order Execution (103)，另有 Replace (104) |
 | 識別 | SecurityCode + OrderId（per security 唯一） | SymbolIndex + OrderID |
 | Byte order | little-endian | little-endian |
 
@@ -99,6 +99,51 @@ CMake 會用 FetchContent 抓 abseil（20260526.0）、ankerl::unordered_dense�
 真實 NYSE 樣本：下載 `ftp.nyse.com/Real Time Data Samples/NYSE XDP/NYSE_IBF/` 的檔案放到 `data/`，
 `obl_dump`/`obl_bench` 可直接讀 `.pcap.gz`。A/B 線預設以 UDP port 做仲裁（`--key-by-group` 改為 group+port）；
 `--port P` 只看單一 channel。pcapng 需先 `editcap -F pcap` 轉檔。
+
+## HKEX OMD-C decoder（`include/obl/omdc/`）
+
+依 HKEX 公開的 OMD-C Binary Interface Specifications v1.47 與 Developer's Guide v1.15 實作，
+同時是之後 FPGA 版本（[`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)）的參考模型。
+
+| 檔案 | 內容 |
+|---|---|
+| `messages.hpp` | 封包標頭與訊息 layout：30/31/32/33/34、50/51、11/20/21、100/105/203、RTS 的 101/102/201/202；encoder 與 decoder 共用同一組 offset |
+| `decoder.hpp` | 封包結構檢查、**訊息層級 A/B 仲裁**、heartbeat gap 偵測、Sequence Reset |
+| `book_adapter.hpp` | → 任何 book 變體（`L3Book`、aggregate 簿）；證券參考資料；feed 不變量檢查 |
+| `event_recorder.hpp` | → `book::Event`（給 `obl_bench`） |
+| `spread_table.hpp` | 價格 ↔ tick 索引（依 SpreadTableCode 分段；表格可由檔案載入） |
+
+仲裁語意（與 XDP 版本的差異）：
+
+- A/B 兩線的訊息與序號相同，但**封包切法可以不同**，所以以訊息為單位仲裁：部分重疊的封包從第一則新訊息開始處理。
+- 序號超前的封包**先暫存、不套用**，等另一條線補洞；超過 `--hold-us`（預設 1000 µs）才宣告 gap、回報給 visitor，
+  再處理暫存的封包。缺口之後的訊息不會先套用（Modify/Delete 可能指向缺口裡的 Add）。
+- Heartbeat 的 SeqNum 是上一則訊息的序號，安靜期間也能發現漏掉的尾巴。
+- Sequence Reset：清該頻道的證券。規格說 reset 之後預期 `NewSeqNo`（= 1），但 reset 本身也帶序號 1，
+  所以下一則是 1 還是 2 兩種都接受，並在統計中記錄實際看到的是哪一種（`data numbered NewSeqNo+1 after reset`）。
+
+Book 對應：board lot 簿的 key 是 SecurityCode，零股簿是 SecurityCode + 100000；Modify 只帶新數量，價格取自掛單；
+**數量增加視為失去排隊優先權**（`OrderBookPosition` 對證券一律為 0，feed 無法確認，需用真實資料驗證）；
+Trade 不改簿；Sequence Reset 清該頻道、DR Signal 1 清全部。
+
+```bash
+# 合成 OMD-C 資料（同一套 order flow 由 XDP 轉譯；B 線用不同的封包切法、晚 --skew-ns 到）
+./build/obl_gen --format omdc --out data/omdc.pcap --messages 1e6 --ab --drop-a 0.02 --drop-b 0.02 --drop-both 0.0005
+# 檢查：仲裁/gap 統計、每封包訊息數、存活委託高峰、新單距最佳價幾個 tick、feed 不變量
+./build/obl_dump --format omdc data/omdc.pcap --profile 250000 [--print 50] [--spread-file tables.txt] [--hold-us 1000]
+./build/obl_bench --format omdc data/omdc.pcap --repeat 3
+```
+
+拿到真實錄檔時要看的指標（都應該是 0，否則代表 layout、語意或錄檔有問題）：unknown-order refs（錄檔若從盤中開始則例外）、
+side mismatches、off-grid prices（需載入現行 spread table）、`OrderBookPosition != 0`、crossed books、short msgs、bad side。
+`modify qty increases` 與 reset 後的序號慣例則是要用真實資料確認的規格疑點。
+
+測試（`tests/test_omdc.cpp`）：依規格 offset 手寫的 bytes、封包檢查、規格 4.2 的兩線不同切法範例、暫存補洞、逾時 gap、
+heartbeat gap、reset 兩種序號慣例、暫存上限；**隨機性質測試**（兩線隨機切法、各自掉包、同時掉包、時間差：每則最多處理一次、
+依序、處理過的加上回報的 gap 正好涵蓋整個序列，hold 無上限時回報的缺漏正好等於兩線都沒送到的訊息）；
+adapter 與直接操作 L3 book 的結果（含排隊順序）一致；XDP 原始 order flow 與轉譯成 OMD-C、經兩線掉包後重建的 book 完全相同。
+植入錯誤（部分重疊沒跳過、不暫存直接報 gap、忽略 heartbeat、補洞後計時器重設、reset 忽略 NewSeqNo、
+零股混進整股簿、漏 side 檢查、暫存沒換成較長的封包、Delete 沒派送）都會被測試抓到；「單則 gap 不回報」會讓仲裁器卡住（測試逾時）。
 
 ## 合成資料模型（`include/obl/sim/generator.hpp`）
 
@@ -529,5 +574,7 @@ Nasdaq ITCH 熱門 20 檔、模擬封包、≥20 筆的爆量封包 p50（同一
 - [ ] 讓合成資料的價位深度更接近真實（目前最熱價位 ~3,400 筆掛單，偏多）；或用真實樣本校準分佈
 - [ ] 在較安靜的機器（isolcpus / 固定頻率）重跑，降低雜訊
 - [ ] 量測拆解：perf counters（cache miss / branch miss）per event type
-- [ ] OMD-C SF adapter（30/31/32/33/34/50…）
+- [x] OMD-C SF decoder + adapter（30/31/32/33/34/50…，訊息層級 A/B 仲裁）
+- [ ] 用真實 OMD-C 錄檔跑 `obl_dump --format omdc`，回答規劃文件 §9 的 R1/R2/R4/R6
+- [ ] OMD-C refresh 頻道（快照＋即時封包緩衝，依 Refresh Complete 的 LastSeqNum 對齊）
 - [ ] OMD-C SF 硬體（FPGA）解行情：規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)

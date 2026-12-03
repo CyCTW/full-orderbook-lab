@@ -460,3 +460,9 @@ SP 的 Aggregate Order Book Update (53) 是交易所算好的 10 個 tick 深度
 
 建議的第一步：**第 0 階段的 C++ OMD-C decoder＋`obl_dump` 支援**。它不依賴板卡決策，
 一拿到錄檔就能回答 R1、R2、R4、R6，這些答案決定後面所有的容量與架構選擇。
+
+**進度（2026-12-03）**：`include/obl/omdc/`（messages / decoder / book_adapter / event_recorder / spread_table）、
+`obl_gen --format omdc`、`obl_dump --format omdc`、`obl_bench --format omdc` 與 `tests/test_omdc.cpp` 已完成，
+仲裁器實作了 §4.3 的 hold → gap 語意與 heartbeat gap 偵測。尚未做：refresh 頻道處理（§6.3）、RTS client。
+`obl_dump --format omdc` 已輸出 R1（存活委託高峰）、R6（新單距最佳價 tick 分佈）、每封包訊息數，以及 R2/R3
+的檢查指標（unknown order、modify 數量增加次數），等真實錄檔。

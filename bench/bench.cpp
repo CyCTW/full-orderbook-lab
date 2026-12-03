@@ -2,6 +2,7 @@
 //
 //   obl_bench FILE.pcap[.gz] [--repeat 3] [--latency] [--only SUBSTR] [--reserve N]
 //                            [--prefetch K [--prefetch-min-orders N]] [--port P] [--key-by-group] [--tick cent|mpv|none] [--no-fork]
+//                            [--format omdc [--hold-us US]]   (HKEX OMD-C SF capture)
 //
 // The capture is decoded once into feed-neutral events; each variant then
 // replays the same events. Every variant runs in a forked child so it starts
@@ -28,6 +29,7 @@
 #include "capture_util.hpp"
 #include "obl/book/events.hpp"
 #include "obl/book/variants.hpp"
+#include "obl/omdc/event_recorder.hpp"
 #include "obl/xdp/book_adapter.hpp"
 
 namespace {
@@ -205,11 +207,17 @@ Result run_variant(const std::vector<book::Event>& events, const pcap::Capture& 
   if (!cap.datagrams.empty()) {  // end to end: arbitration + decode + book, straight from the packets
     auto b = std::make_unique<Book>();
     if (reserve) b->reserve(reserve, 1 << 16);
-    xdp::BookAdapter<Book> adapter(*b, opt.tick);
     const auto t0 = Clock::now();
-    const auto st = tools::decode_capture(cap, opt, adapter);
+    std::uint64_t messages;
+    if (opt.format == tools::Format::Omdc) {
+      omdc::BookAdapter<Book> adapter(*b);
+      messages = tools::decode_capture_omdc(cap, opt, adapter).messages;
+    } else {
+      xdp::BookAdapter<Book> adapter(*b, opt.tick);
+      messages = tools::decode_capture(cap, opt, adapter).messages;
+    }
     const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
-    r.e2e_ns = ns / std::max<std::uint64_t>(1, st.messages);
+    r.e2e_ns = ns / std::max<std::uint64_t>(1, messages);
     if (b->checksum() != r.checksum) r.level_missing += 1'000'000;  // flags a decoder/replay divergence
   }
   r.ok = true;
@@ -273,12 +281,21 @@ int main(int argc, char** argv) {
   } else {
     cap = tools::load_capture(args.positional());
     events.reserve(cap.datagrams.size() * 8);
-    xdp::EventRecorder rec(events, opt.tick);
     const auto t0 = Clock::now();
-    const auto st = tools::decode_capture(cap, opt, rec);
+    std::uint64_t messages;
+    if (opt.format == tools::Format::Omdc) {
+      omdc::EventRecorder rec(events);
+      const auto st = tools::decode_capture_omdc(cap, opt, rec);
+      tools::print_decode_stats(st);
+      messages = st.messages;
+    } else {
+      xdp::EventRecorder rec(events, opt.tick);
+      const auto st = tools::decode_capture(cap, opt, rec);
+      tools::print_decode_stats(st);
+      messages = st.messages;
+    }
     const double decode_ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
-    tools::print_decode_stats(st);
-    std::printf("decode+record %.1f ns/msg\n", decode_ns / std::max<std::uint64_t>(1, st.messages));
+    std::printf("decode+record %.1f ns/msg\n", decode_ns / std::max<std::uint64_t>(1, messages));
     if (args.has("save-events")) {
       book::save_events(args.str("save-events", ""), events);
       std::printf("saved events to %s\n", args.str("save-events", "").c_str());
