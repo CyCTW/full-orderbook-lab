@@ -530,3 +530,4 @@ Nasdaq ITCH 熱門 20 檔、模擬封包、≥20 筆的爆量封包 p50（同一
 - [ ] 在較安靜的機器（isolcpus / 固定頻率）重跑，降低雜訊
 - [ ] 量測拆解：perf counters（cache miss / branch miss）per event type
 - [ ] OMD-C SF adapter（30/31/32/33/34/50…）
+- [ ] OMD-C SF 硬體（FPGA）解行情：規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)
