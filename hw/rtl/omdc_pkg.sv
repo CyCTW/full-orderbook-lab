@@ -21,6 +21,10 @@ package omdc_pkg;
   localparam logic [3:0] OP_OTHER       = 4'd11;  // any other message: type + size only
   localparam logic [3:0] OP_GAP         = 4'd12;  // messages [seq, last] lost
   localparam logic [3:0] OP_MALFORMED   = 4'd13;  // packet structure broken mid-stream: [seq, last] not delivered
+  localparam logic [3:0] OP_RECOVERY    = 4'd14;  // book engine only (omdc_recovery -> book_engine); aux:
+  localparam logic [31:0] REC_BEGIN = 32'd1;      //   books of the channel stale, then quiet (unpublished)
+  localparam logic [31:0] REC_CLEAR = 32'd2;      //   books of the channel cleared
+  localparam logic [31:0] REC_LIVE  = 32'd3;      //   not quiet; every book of the channel published
 
   // Gap causes, same order as omdc::GapCause.
   localparam logic [1:0] GAP_HOLD_TIMEOUT = 2'd0;

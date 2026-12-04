@@ -127,10 +127,17 @@ if(OBL_WITH_RTL)
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
     add_test(NAME tb_book_engine COMMAND tb_book_engine --quick)
 
+    add_executable(tb_omdc_recovery hw/tb/tb_omdc_recovery.cpp)
+    target_include_directories(tb_omdc_recovery PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_omdc_recovery SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv TOP_MODULE omdc_recovery PREFIX Vomdc_recovery
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GBUF_AW=4)
+    add_test(NAME tb_omdc_recovery COMMAND tb_omdc_recovery --quick)
+
     add_executable(tb_omdc_top hw/tb/tb_omdc_top.cpp)
     target_include_directories(tb_omdc_top PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)
   else()

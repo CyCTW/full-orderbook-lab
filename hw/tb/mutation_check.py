@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Checks the RTL testbenches themselves: plants one bug at a time in hw/rtl/,
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
-omdc_top.sv: tb_omdc_top, the front end: tb_omdc_frontend) and expects
-`<tb> --quick` to fail.
+omdc_recovery.sv: tb_omdc_recovery, omdc_top.sv: tb_omdc_top, the front end:
+tb_omdc_frontend) and expects `<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|top]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|rec|top]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -53,8 +53,8 @@ MUTATIONS = [
     ("insert: tie goes to table 2", "book_engine.sv",
      "if (occ1_q < occ0_q) begin", "if (occ1_q <= occ0_q) begin"),
     ("insert: highest free way", "book_engine.sv",
-     "for (int w = 3; w >= 0; w--)\n      if (!way(bkt, 2'(w)).valid) r = 2'(w);",
-     "for (int w = 0; w < 4; w++)\n      if (!way(bkt, 2'(w)).valid) r = 2'(w);"),
+     "for (int w = 3; w >= 0; w--)\n      if (!live(way(bkt, 2'(w)))) r = 2'(w);",
+     "for (int w = 0; w < 4; w++)\n      if (!live(way(bkt, 2'(w)))) r = 2'(w);"),
     ("kick counter steps by 3", "book_engine.sv",
      "kick_ctr <= kick_ctr + 32'd1;", "kick_ctr <= kick_ctr + 32'd3;"),
     ("one kick fewer before the stash", "book_engine.sv",
@@ -64,8 +64,8 @@ MUTATIONS = [
     ("stash not drained on delete", "book_engine.sv",
      "if (del && dp[SI_W]) begin", "if (del && dp[SI_W] && e_op != OP_DELETE) begin"),
     ("stash drain takes the highest entry", "book_engine.sv",
-     "for (int i = NSTASH - 1; i >= 0; i--)\n      if (st_e[i].valid && (t ?",
-     "for (int i = 0; i < NSTASH; i++)\n      if (st_e[i].valid && (t ?"),
+     "for (int i = NSTASH - 1; i >= 0; i--)\n      if (live(st_e[i]) && (t ?",
+     "for (int i = 0; i < NSTASH; i++)\n      if (live(st_e[i]) && (t ?"),
     ("price band: upper edge excluded", "book_engine.sv",
      "$signed(e_price) <= $signed(band_upper[tab][b])", "$signed(e_price) < $signed(band_upper[tab][b])"),
     ("tick 2^TB accepted", "book_engine.sv",
@@ -88,21 +88,61 @@ MUTATIONS = [
     ("clear leaves the ask L1 bitmap", "book_engine.sv",
      "l1_wa <= {mb_book, 1'b1};", "l1_wa <= {mb_book, 1'b0};"),
     ("clear: no snapshot for a stale empty book", "book_engine.sv",
-     "if (cache_rd != '0 || stale[mb_book]) emit(", "if (cache_rd != '0) emit("),
+     "if ((cache_rd != '0 || stale[mb_book]) && !quiet[", "if ((cache_rd != '0) && !quiet["),
     ("stale mark republishes stale books", "book_engine.sv",
-     "if (!stale[mb_book]) emit(", "if (!stale[mb_book] || mb_book[0]) emit("),
-    ("scrub misses the last bucket", "book_engine.sv",
-     "sc_rv <= sc_i < (BB_MAX+1)'(1 << bbits);", "sc_rv <= sc_i + 1'b1 < (BB_MAX+1)'(1 << bbits);"),
+     "if (!stale[mb_book] && !quiet[", "if ((!stale[mb_book] || mb_book[0]) && !quiet["),
+    ("clear does not step the generation", "book_engine.sv",
+     "slot_gen[mb_book[BK_W-1:1]] + 1'b1;", "slot_gen[mb_book[BK_W-1:1]] + GEN_W'(mb_book[0]);"),
+    ("an entry of an old generation counts as live", "book_engine.sv",
+     "return x.valid && x.gen == slot_gen[x.slot];", "return x.valid && (x.gen == slot_gen[x.slot] || x.slot[0]);"),
+    ("RECOVERY begin does not quiet the channel", "book_engine.sv",
+     "if (mb_quiet) quiet[e_ch] <= 1'b1;", "if (mb_quiet) quiet[e_ch] <= 1'b0;"),
+    ("RECOVERY live does not end the quiet", "book_engine.sv",
+     "REC_LIVE) quiet[in_ch] <= 1'b0;", "REC_LIVE) quiet[in_ch] <= 1'b1;"),
+    ("quiet channel still publishes order updates", "book_engine.sv",
+     "(cur_c != old_c || stale_new != stale_old) && !quiet[slot_ch[slot]])",
+     "(cur_c != old_c || stale_new != stale_old))"),
+    ("RECOVERY live publishes only valid books", "book_engine.sv",
+     "emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);",
+     "if (!stale[mb_book]) emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);"),
+    # refresh recovery
+    ("usable: snapshot must reach the buffer start exactly", "omdc_recovery.sv",
+     "p_front[rp] <= e.aux + 32'd1", "p_front[rp] <= e.aux"),
+    ("min_sync off by one", "omdc_recovery.sv",
+     "e.aux >= p_min[rp]", "e.aux + 32'd1 >= p_min[rp]"),
+    ("replay keeps the event at LastSeqNum", "omdc_recovery.sv",
+     "if (rd_q.seq <= rlast) begin", "if (rd_q.seq < rlast) begin"),
+    ("RECOVERY live carries LastSeqNum, not the last replayed", "omdc_recovery.sv",
+     "rec(p_rt[cp], REC_LIVE, rseq, e.ts)", "rec(p_rt[cp], REC_LIVE, rlast, e.ts)"),
+    ("buffer full one event early", "omdc_recovery.sv",
+     "end else if (p_cnt[cp] == (BUF_AW+1)'(CAP)) begin", "end else if (p_cnt[cp] == (BUF_AW+1)'(CAP - 1)) begin"),
+    ("gap while recovering keeps the buffer", "omdc_recovery.sv",
+     "              p_cnt[cp] <= '0;\n              p_min[cp] <= max32(p_min[cp], e.sec);",
+     "              p_min[cp] <= max32(p_min[cp], e.sec);"),
+    ("DR status 1 does not break a snapshot", "omdc_recovery.sv",
+     "for (int i = 0; i < NREC; i++) p_coll[i] <= 1'b0;", "for (int i = 0; i < NREC; i++) p_coll[i] <= p_coll[i];"),
+    ("DR status 2 begins only pair 0", "omdc_recovery.sv",
+     "if (di == PW'(NREC - 1)) state <= S_IDLE;", "if (di == PW'(NREC - 1) || 1'b1) state <= S_IDLE;"),
+    ("late join on a Sequence Reset", "omdc_recovery.sv",
+     "if (e.op != OP_SEQ_RESET && cfg_late_join) begin", "if (cfg_late_join) begin"),
+    ("snapshot orders keep the refresh channel", "omdc_recovery.sv",
+     "ob.ch <= p_rt[rp];", "ob.ch <= e.ch;"),
+    ("refresh events applied while live", "omdc_recovery.sv",
+     "if (p_live[rp]) begin", "if (p_live[rp] && e.op == OP_REFRESH_END) begin"),
+    ("Sequence Reset during recovery: no RECOVERY live", "omdc_recovery.sv",
+     "state <= S_SLIVE;", "state <= S_IDLE;"),
     # integration
     ("event FIFO filters out gaps", "omdc_top.sv",
-     "ev_op == OP_DR || ev_op == OP_GAP ||", "ev_op == OP_DR ||"),
+     "ev_op == OP_REFRESH_END || ev_op == OP_GAP ||", "ev_op == OP_REFRESH_END ||"),
+    ("event FIFO filters out Refresh Complete", "omdc_top.sv",
+     "ev_op == OP_REFRESH_END || ev_op == OP_GAP ||", "ev_op == OP_GAP ||"),
     ("a drop is not remembered (no marker)", "omdc_top.sv",
      "        lost <= 1'b1;\n", "        lost <= lost;\n"),
     ("marker carries DR status 1 (clear) instead of 2", "omdc_top.sv",
-     "marker = '{op: OP_DR, aux: 32'd2", "marker = '{op: OP_DR, aux: 32'd1"),
+     "marker = '{op: OP_DR, ch: '1, aux: 32'd2", "marker = '{op: OP_DR, ch: '1, aux: 32'd1"),
 ]
 
-TB_OF = {"book_engine.sv": "tb_book_engine", "omdc_top.sv": "tb_omdc_top"}
+TB_OF = {"book_engine.sv": "tb_book_engine", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top"}
 
 
 def target(f):
@@ -120,9 +160,10 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "top") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "rec", "top") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
-    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "top": "tb_omdc_top"}.get(only)
+    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "rec": "tb_omdc_recovery",
+            "top": "tb_omdc_top"}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
     originals = {f: (RTL / f).read_text() for f in {m[1] for m in muts}}
     survived = 0

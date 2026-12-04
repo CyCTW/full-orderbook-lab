@@ -42,6 +42,12 @@
 // Delete (or Modify to 0) of a table entry: the lowest stash entry whose
 // bucket in that table is the freed one moves into the freed way, so the
 // stash drains as orders leave.
+// Generation tags: every slot has a kGenBits-bit generation; an entry is live
+// only while its generation equals its slot's. Clearing a book's slot just
+// increments the generation (O(1), no table scan): its entries become free
+// space wherever they are (counted as free by inserts, never matched). After
+// 2^kGenBits clears of one slot a never-overwritten entry would come back to
+// life; production resets the tables daily (start of day).
 //
 // Levels: per book side and tick, quantity mod 2^kQtyBits and count mod
 // 2^kCountBits. Price 0 is a market order (spec): stored in the order table,
@@ -61,6 +67,12 @@
 //   SEQ_RESET       clear every book of the event's channel.
 //   DR              DRStatus 1: clear all books; 2: all books stale.
 //   GAP / MALFORMED all books of the event's channel stale (messages lost).
+//   RECOVERY        (from the recovery stage, hwmodel::Recovery; aux = what)
+//                   1 begin: books of the channel stale (published as usual),
+//                     then the channel goes quiet: nothing of it is published
+//                   2 clear: books of the channel cleared (quiet: unpublished)
+//                   3 live:  the channel is no longer quiet; every book of it
+//                     is published, changed or not
 //   anything else   ignored.
 // Clearing a book removes its orders and levels and its stale flag.
 //
@@ -83,7 +95,10 @@ namespace obl::hwmodel {
 enum class Op : std::uint8_t {
   None = 0, Add = 1, Modify = 2, Delete = 3, AddOdd = 4, DeleteOdd = 5, Trade = 6, TradeCancel = 7,
   SeqReset = 8, Dr = 9, RefreshEnd = 10, Other = 11, Gap = 12, Malformed = 13,
+  Recovery = 14,  // engine-internal (hwmodel::Recovery -> book engine); aux: RecoveryOp
 };
+
+enum RecoveryOp : std::uint32_t { kRecBegin = 1, kRecClear = 2, kRecLive = 3 };
 
 // The fields of an omdc_decode event the book engine reads.
 struct Event {
@@ -108,6 +123,9 @@ inline constexpr std::uint64_t kQtyMask = (std::uint64_t{1} << kQtyBits) - 1;
 inline constexpr std::uint32_t kCountMask = (std::uint32_t{1} << kCountBits) - 1;
 inline constexpr std::uint32_t kSecLimit = 1u << 17;
 inline constexpr int kMaxKicks = 16;
+inline constexpr int kGenBits = 12;
+inline constexpr std::uint32_t kGenMask = (1u << kGenBits) - 1;
+inline constexpr std::uint32_t kMaxChannels = 16;
 
 struct SnapLevel {
   std::int32_t price = 0;
@@ -151,7 +169,7 @@ struct Counters {
   std::uint64_t table_full = 0;
   std::uint64_t book_clears = 0;   // books cleared (Sequence Reset, DR 1)
   std::uint64_t snapshots = 0;
-  std::uint64_t stash_used = 0;    // current
+  std::uint64_t stash_used = 0;    // live stash entries now
   std::uint64_t stash_high = 0;    // high-water mark
   std::uint64_t kicks = 0;         // cuckoo evictions
   bool operator==(const Counters&) const = default;
@@ -218,6 +236,7 @@ class BookEngine {
     if (cfg_.depth < 1 || cfg_.depth > kMaxDepth) throw std::invalid_argument("depth");
     sec_tab_.assign(kSecLimit, kNoSlot);
     slots_.resize(cfg_.slots);
+    gen_.assign(cfg_.slots, 0);
     books_.resize(cfg_.slots * 2);
     const std::size_t nb = std::size_t{1} << cfg_.bucket_bits;
     table_[0].assign(nb * 4, {});
@@ -244,6 +263,17 @@ class BookEngine {
   // ---------------------------------------------------------------- events
   template <class Out>  // Out: void(const Snapshot&)
   void on_event(const Event& e, Out&& out) {
+    on_event_(e, out);
+    cnt_.stash_used = 0;
+    for (const Entry& x : stash_) cnt_.stash_used += live(x);
+    cnt_.stash_high = std::max(cnt_.stash_high, cnt_.stash_used);
+  }
+
+  bool quiet(std::uint32_t channel) const { return channel < kMaxChannels && quiet_[channel]; }
+
+ private:
+  template <class Out>
+  void on_event_(const Event& e, Out& out) {
     switch (e.op) {
       case Op::Add:
       case Op::AddOdd: add(e, e.op == Op::AddOdd, out); break;
@@ -261,10 +291,29 @@ class BookEngine {
       case Op::Malformed:
         for_books([&](std::uint32_t s) { return slots_[s].channel == e.ch; }, e, out, false);
         break;
+      case Op::Recovery: {
+        const auto mine = [&](std::uint32_t s) { return slots_[s].channel == e.ch; };
+        if (e.ch >= kMaxChannels) break;
+        if (e.aux == kRecBegin) {
+          for_books(mine, e, out, false);
+          quiet_[e.ch] = true;
+        } else if (e.aux == kRecClear) {
+          for_books(mine, e, out, true);
+        } else if (e.aux == kRecLive) {
+          quiet_[e.ch] = false;
+          for (std::uint32_t s = 0; s < cfg_.slots; ++s)
+            if (slots_[s].valid && mine(s)) {
+              publish(s, false, e, out, true);
+              publish(s, true, e, out, true);
+            }
+        }
+        break;
+      }
       default: break;
     }
   }
 
+ public:
   // Current top-N of a book (what the last snapshot showed, if any changed).
   Snapshot top(std::uint32_t slot, bool odd) const {
     Snapshot s;
@@ -300,7 +349,10 @@ class BookEngine {
     bool market = false;
     std::uint32_t tick = 0;
     std::uint32_t qty = 0;
+    std::uint32_t gen = 0;
   };
+
+  bool live(const Entry& x) const { return x.valid && x.slot < cfg_.slots && x.gen == gen_[x.slot]; }
 
   // ---------------------------------------------------------------- order table
   static std::uint32_t fmix32(std::uint32_t x) {
@@ -328,7 +380,7 @@ class BookEngine {
   Loc find(std::uint32_t sec, bool odd, std::uint64_t id) {
     const std::uint32_t k = hash_k(sec, odd, id);
     const std::size_t b[2] = {std::size_t{h1(k)} * 4, std::size_t{h2(k)} * 4};
-    const auto match = [&](const Entry& e) { return e.valid && e.sec == sec && e.odd == odd && e.id == id; };
+    const auto match = [&](const Entry& e) { return live(e) && e.sec == sec && e.odd == odd && e.id == id; };
     for (int t = 0; t < 2; ++t)
       for (std::size_t w = 0; w < 4; ++w)
         if (match(table_[t][b[t] + w])) return {t, b[t] + w};
@@ -347,18 +399,18 @@ class BookEngine {
     const std::size_t b[2] = {bucket_of(x, 0), bucket_of(x, 1)};
     int occ[2] = {0, 0};
     for (int t = 0; t < 2; ++t)
-      for (std::size_t w = 0; w < 4; ++w) occ[t] += table_[t][b[t] + w].valid;
+      for (std::size_t w = 0; w < 4; ++w) occ[t] += live(table_[t][b[t] + w]);
     if (std::min(occ[0], occ[1]) < 4) {
       const int t = occ[0] <= occ[1] ? 0 : 1;
       for (std::size_t w = 0; w < 4; ++w)
-        if (!table_[t][b[t] + w].valid) {
+        if (!live(table_[t][b[t] + w])) {
           table_[t][b[t] + w] = x;
           return true;
         }
     }
     std::size_t si = stash_.size();
     for (std::size_t i = 0; i < stash_.size(); ++i)
-      if (!stash_[i].valid) {
+      if (!live(stash_[i])) {
         si = i;
         break;
       }
@@ -372,30 +424,25 @@ class BookEngine {
       t = 1 - t;
       bk = bucket_of(x, t);
       for (std::size_t v = 0; v < 4; ++v)
-        if (!table_[t][bk + v].valid) {
+        if (!live(table_[t][bk + v])) {
           table_[t][bk + v] = x;
           return true;
         }
     }
     stash_[si] = x;
-    cnt_.stash_high = std::max(cnt_.stash_high, ++cnt_.stash_used);
     return true;
   }
 
   void erase(Loc l) {
     at(l).valid = false;
-    if (l.t == 2) {
-      --cnt_.stash_used;
-      return;
-    }
+    if (l.t == 2) return;
     const std::uint32_t bucket = static_cast<std::uint32_t>(l.i / 4);
     for (Entry& x : stash_) {
-      if (!x.valid) continue;
+      if (!live(x)) continue;
       const std::uint32_t k = hash_k(x.sec, x.odd, x.id);
       if ((l.t == 0 ? h1(k) : h2(k)) == bucket) {
         at(l) = x;
         x.valid = false;
-        --cnt_.stash_used;
         return;
       }
     }
@@ -438,7 +485,7 @@ class BookEngine {
       if (!priced) {
         ++cnt_.bad_price;
         b.stale = true;
-      } else if (!insert({true, e.sec, odd, e.id, slot, side, market, market ? 0 : tick, e.qty})) {
+      } else if (!insert({true, e.sec, odd, e.id, slot, side, market, market ? 0 : tick, e.qty, gen_[slot]})) {
         ++cnt_.table_full;
         b.stale = true;
       } else {
@@ -507,6 +554,7 @@ class BookEngine {
   void for_books(Pick pick, const Event& e, Out& out, bool clear) {
     for (std::uint32_t s = 0; s < cfg_.slots; ++s) {
       if (!slots_[s].valid || !pick(s)) continue;
+      if (clear) gen_[s] = (gen_[s] + 1) & kGenMask;  // the slot's orders are gone
       for (int odd = 0; odd < 2; ++odd) {
         Book& b = book(s, odd);
         if (clear) {
@@ -518,17 +566,6 @@ class BookEngine {
           b.stale = true;
         }
       }
-    }
-    if (clear) {
-      const auto drop = [&](Entry& x) { return x.valid && x.slot < cfg_.slots && slots_[x.slot].valid && pick(x.slot); };
-      for (auto& t : table_)
-        for (auto& x : t)
-          if (drop(x)) x.valid = false;
-      for (auto& x : stash_)
-        if (drop(x)) {
-          x.valid = false;
-          --cnt_.stash_used;
-        }
     }
     for (std::uint32_t s = 0; s < cfg_.slots; ++s)
       if (slots_[s].valid && pick(s)) {
@@ -550,12 +587,16 @@ class BookEngine {
     s.stale = b.stale;
   }
 
+  // Publishes the book if it differs from what was last published (or `force`),
+  // unless its channel is quiet.
   template <class Out>
-  void publish(std::uint32_t slot, bool odd, const Event& e, Out& out) {
+  void publish(std::uint32_t slot, bool odd, const Event& e, Out& out, bool force = false) {
+    if (quiet(slots_[slot].channel)) return;
     Book& b = book(slot, odd);
     Snapshot s;
     fill_top(slot, odd, s);
-    if (s.nb == b.last.nb && s.na == b.last.na && s.bid == b.last.bid && s.ask == b.last.ask && s.stale == b.last.stale)
+    if (!force && s.nb == b.last.nb && s.na == b.last.na && s.bid == b.last.bid && s.ask == b.last.ask &&
+        s.stale == b.last.stale)
       return;
     s.slot = slot;
     s.odd = odd;
@@ -577,6 +618,8 @@ class BookEngine {
   std::vector<Book> books_;
   std::vector<Entry> table_[2];
   std::vector<Entry> stash_;
+  std::vector<std::uint32_t> gen_;              // per slot
+  std::array<bool, kMaxChannels> quiet_{};
   std::uint64_t kick_ctr_ = 0;
 };
 

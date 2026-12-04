@@ -377,6 +377,13 @@
 
 硬體版本的狀態機與這兩條規則一致，用同一組測試情境（`tests/test_omdc.cpp` 的 recovery 測試）產生向量。
 
+**實作（2026-12-04）**：`hwmodel::Recovery`（位元精確模型）＋`hw/rtl/omdc_recovery.sv`，放在 event FIFO 與簿引擎之間。
+與上面 1–5 步的差異：快照**不收集也不緩衝**，第 3 步的清簿（RECOVERY clear）之後，refresh 頻道的 Add Order 直接改成即時頻道的事件
+送進簿引擎，套用到 quiet（不發佈）的簿；快照不能用（太舊、作廢）就再 clear 一次、從這個 Refresh Complete 開始收下一份。
+所以只有即時頻道的委託事件要緩衝（每組 2^REC_AW 筆）。清簿用世代編號（slot 世代 +1），O(1)。回到 LIVE 時每本簿無條件發佈一次。
+重放是阻塞的：期間其他頻道的事件在 event FIFO 排隊（量產要放大 FIFO 或改外部記憶體）。驗證用「無損等價」：有掉包的 session
+恢復後，每一筆非 stale 快照都等於無損版本在同一序號後的簿。
+
 ### 6.4 其他例外
 
 | 情況 | 處理 |
@@ -508,8 +515,14 @@ frame → 快照與 C++ 全鏈相同。與 §4.7–4.9 原構想的差異：
   刪除時把 stash 中屬於空出 bucket 的委託搬回，負載 80% 下 stash 最高 2 格。
 - 價位梯＋兩層 bitmap（L0 每 64 tick、L1 每個 L0 word），清簿只清 L1（lazy）；前 N 快取就是上次發佈的內容，
   補位最多 4 拍。
-- 清簿時委託表逐 bucket 掃描（2^B 拍）；量產版改世代編號。
+- 清簿用世代編號（每 slot 12 bit，委託記下寫入時的世代；清簿＝世代 +1，不掃表）。
 - event FIFO 滿時丟事件並排入「全部 stale」標記（等同 DR status 2），保持順序；合成資料線速下 FIFO 最高 217／512。
 - 每筆事件的 latency 目前約 9 拍，高於 §5.1 的預算；切 pipeline、時序收斂時再處理（瓶頸目前在前端）。
 
-尚未做：硬體 refresh 恢復（§6.3）、世代編號、委託表放大（URAM／外部記憶體）、合成／時序收斂、快照 DMA。
+**第 4 階段（部分）：硬體 refresh 恢復與世代編號（2026-12-04）**：`hw/rtl/omdc_recovery.sv`（§6.3，最多 4 組 refresh →
+即時頻道）與 `hwmodel::Recovery` 逐筆相同（隨機事件流、緩衝 16 筆、隨機 backpressure；輸出事件、13 個計數器、live 旗標，
+12 種植入錯誤全部抓到）。簿引擎加上世代編號與 RECOVERY 事件（begin／clear／live、quiet 頻道），仍與 hwmodel 逐筆相同（25 種植入錯誤）。
+`omdc_top.sv` 的 event FIFO 改收 Refresh Complete，「全部 stale」標記放在保留頻道，也會觸發每組恢復；整條路徑加上 refresh 頻道
+（真 gap、盤中加入、refresh 掉包、線速、過載）與 C++ 全鏈相同，過載後的簿經 refresh 回到與無損版本相同。
+
+尚未做：委託表放大（URAM／外部記憶體）、RTS 補洞（§6.2）、合成／時序收斂、快照 DMA、重放期間不阻塞其他頻道。

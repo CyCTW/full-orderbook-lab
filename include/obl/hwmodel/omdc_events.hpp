@@ -38,6 +38,11 @@ class OmdcEventSink : public omdc::NullVisitor {
     e.aux = m.dr_status;
     sink_(e);
   }
+  void on_refresh_complete(const omdc::MsgContext& c, const omdc::RefreshComplete& m) {
+    Event e = base(c, Op::RefreshEnd);
+    e.aux = m.last_seq_num;
+    sink_(e);
+  }
   void on_gap(std::uint32_t channel, std::uint32_t first, std::uint32_t last, omdc::GapCause cause) {
     Event e;
     e.op = Op::Gap;

@@ -1,18 +1,23 @@
 // OMD-C SF market data path: two MAC ports -> front end (omdc_frontend:
-// parsing, A/B arbitration, message decoding) -> event FIFO -> book engine
-// (book_engine: top-N price-level snapshots per book).
+// parsing, A/B arbitration, message decoding) -> event FIFO -> refresh
+// recovery (omdc_recovery: gaps and late joins recovered from the refresh
+// channel) -> book engine (book_engine: top-N price-level snapshots per book).
 //
 // The front end has no backpressure (at most one event per cycle); the book
 // engine takes one event at a time (several cycles each). The FIFO between
 // them holds only the events the book engine uses (order messages, Sequence
-// Reset, DR Signal, gaps, malformed packets) and absorbs bursts. If it is
-// full, events are dropped: from the first drop until there is a cycle with
-// room and no new event, every arriving event is dropped, then a marker with
-// the meaning of DR Signal status 2 is queued (all books stale), in order with
-// the events around it, so no book looks valid after messages were lost.
+// Reset, DR Signal, Refresh Complete, gaps, malformed packets) and absorbs
+// bursts. If it is full, events are dropped: from the first drop until there
+// is a cycle with room and no new event, every arriving event is dropped, then
+// a marker with the meaning of DR Signal status 2 is queued (all books stale;
+// every recovery pair starts recovering), on channel 2^CH_W - 1 (reserved: no
+// feed channel may use it), in order with the events around it, so no book
+// looks valid after messages were lost.
 //
-// cfg_pause holds the book engine (it finishes the event in hand) so software
-// can rewrite its tables while frames keep arriving; the FIFO fills meanwhile.
+// cfg_pause holds the book engine (it finishes the event in hand) and the
+// recovery stage so software can rewrite the engine's tables while frames
+// keep arriving; the FIFO fills meanwhile. The recovery pairs (cfg_rec_*) are
+// written before traffic starts.
 
 module omdc_top
   import omdc_pkg::*;
@@ -23,6 +28,8 @@ module omdc_top
   parameter int NTAB   = 8,
   parameter int FIFO_WORDS = 2048,
   parameter int EVQ_AW = 9,     // event FIFO: 2^EVQ_AW events
+  parameter int NREC   = 4,     // refresh recovery pairs
+  parameter int REC_AW = 12,    // per pair: 2^REC_AW buffered real-time events
   parameter int SLOT_W = 5,
   parameter int TB     = 15,
   parameter int BB_MAX = 12,
@@ -80,6 +87,14 @@ module omdc_top
   input  logic [31:0]             cfg_band_step,
   input  logic [31:0]             cfg_band_base,
   input  logic [32:0]             cfg_band_recip,
+  // refresh recovery configuration (pair: refresh channel -> real-time channel)
+  input  logic                    cfg_late_join,
+  input  logic                    cfg_rec_we,
+  input  logic [$clog2(NREC)-1:0] cfg_rec_idx,
+  input  logic                    cfg_rec_valid,
+  input  logic [CH_W-1:0]         cfg_rec_refresh,
+  input  logic [CH_W-1:0]         cfg_rec_rt,
+  output logic [NREC-1:0]         rec_live,
   // snapshots
   output logic                    snap_valid,
   output logic [SLOT_W-1:0]       snap_slot,
@@ -123,7 +138,20 @@ module omdc_top
   output logic [31:0]             cnt_stash_used,
   output logic [31:0]             cnt_stash_high,
   output logic [31:0]             cnt_kicks,
-  output logic [31:0]             cnt_busy_cycles
+  output logic [31:0]             cnt_busy_cycles,
+  output logic [31:0]             cnt_rec_late_joins,
+  output logic [31:0]             cnt_rec_gaps,
+  output logic [31:0]             cnt_rec_drs,
+  output logic [31:0]             cnt_rec_recovered,
+  output logic [31:0]             cnt_rec_snapshots_complete,
+  output logic [31:0]             cnt_rec_snapshots_too_old,
+  output logic [31:0]             cnt_rec_snapshots_broken,
+  output logic [31:0]             cnt_rec_refresh_applied,
+  output logic [31:0]             cnt_rec_refresh_ignored,
+  output logic [31:0]             cnt_rec_buffered,
+  output logic [31:0]             cnt_rec_buffered_applied,
+  output logic [31:0]             cnt_rec_buffered_discarded,
+  output logic [31:0]             cnt_rec_buffer_restarts
 );
   // ---------------------------------------------------------------- front end
   logic              ev_valid, fe_idle;
@@ -172,16 +200,16 @@ module omdc_top
   logic            lost;
 
   wire fwd = ev_valid && (ev_op == OP_ADD || ev_op == OP_MODIFY || ev_op == OP_DELETE || ev_op == OP_ADD_ODD ||
-                          ev_op == OP_DELETE_ODD || ev_op == OP_SEQ_RESET || ev_op == OP_DR || ev_op == OP_GAP ||
-                          ev_op == OP_MALFORMED);
+                          ev_op == OP_DELETE_ODD || ev_op == OP_SEQ_RESET || ev_op == OP_DR ||
+                          ev_op == OP_REFRESH_END || ev_op == OP_GAP || ev_op == OP_MALFORMED);
   wire bev_t in_ev = '{op: ev_op, ch: ev_ch, seq: ev_seq, sec: ev_sec, id: ev_id, price: ev_price, qty: ev_qty,
                        side: ev_side, aux: ev_aux, ts: ev_ts};
-  wire bev_t marker = '{op: OP_DR, aux: 32'd2, default: '0};
+  wire bev_t marker = '{op: OP_DR, ch: '1, aux: 32'd2, default: '0};
 
-  logic be_valid, be_ready, be_idle;
+  logic rc_in_valid, rc_in_ready, rc_idle;
   wire  bev_t head = q_mem[q_rp[EVQ_AW-1:0]];
-  assign be_valid = !q_empty && !cfg_pause;
-  wire  pop = be_valid && be_ready;
+  assign rc_in_valid = !q_empty && !cfg_pause;
+  wire  pop = rc_in_valid && rc_in_ready;
 
   logic            push;
   bev_t            push_ev;
@@ -221,12 +249,34 @@ module omdc_top
     end
   end
 
+  // ---------------------------------------------------------------- refresh recovery
+  logic            rc_out_valid, be_valid, be_ready, be_idle;
+  bev_t            be_ev;
+  assign be_valid = rc_out_valid && !cfg_pause;
+
+  omdc_recovery #(.CH_W(CH_W), .NREC(NREC), .BUF_AW(REC_AW)) u_rc (
+    .clk, .rst,
+    .in_valid(rc_in_valid), .in_ready(rc_in_ready), .in_op(head.op), .in_ch(head.ch), .in_seq(head.seq),
+    .in_sec(head.sec), .in_id(head.id), .in_price(head.price), .in_qty(head.qty), .in_side(head.side),
+    .in_aux(head.aux), .in_ts(head.ts),
+    .out_valid(rc_out_valid), .out_ready(be_ready && !cfg_pause), .out_op(be_ev.op), .out_ch(be_ev.ch),
+    .out_seq(be_ev.seq), .out_sec(be_ev.sec), .out_id(be_ev.id), .out_price(be_ev.price), .out_qty(be_ev.qty),
+    .out_side(be_ev.side), .out_aux(be_ev.aux), .out_ts(be_ev.ts),
+    .cfg_late_join, .cfg_rec_we, .cfg_rec_idx, .cfg_rec_valid, .cfg_rec_refresh, .cfg_rec_rt,
+    .idle(rc_idle), .live(rec_live),
+    .cnt_late_joins(cnt_rec_late_joins), .cnt_gaps(cnt_rec_gaps), .cnt_drs(cnt_rec_drs),
+    .cnt_recovered(cnt_rec_recovered), .cnt_snapshots_complete(cnt_rec_snapshots_complete),
+    .cnt_snapshots_too_old(cnt_rec_snapshots_too_old), .cnt_snapshots_broken(cnt_rec_snapshots_broken),
+    .cnt_refresh_applied(cnt_rec_refresh_applied), .cnt_refresh_ignored(cnt_rec_refresh_ignored),
+    .cnt_buffered(cnt_rec_buffered), .cnt_buffered_applied(cnt_rec_buffered_applied),
+    .cnt_buffered_discarded(cnt_rec_buffered_discarded), .cnt_buffer_restarts(cnt_rec_buffer_restarts));
+
   // ---------------------------------------------------------------- book engine
   book_engine #(.CH_W(CH_W), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH), .DMAX(DMAX)) u_be (
     .clk, .rst,
-    .in_valid(be_valid), .in_ready(be_ready), .in_op(head.op), .in_ch(head.ch), .in_seq(head.seq),
-    .in_sec(head.sec), .in_id(head.id), .in_price(head.price), .in_qty(head.qty), .in_side(head.side),
-    .in_aux(head.aux), .in_ts(head.ts),
+    .in_valid(be_valid), .in_ready(be_ready), .in_op(be_ev.op), .in_ch(be_ev.ch), .in_seq(be_ev.seq),
+    .in_sec(be_ev.sec), .in_id(be_ev.id), .in_price(be_ev.price), .in_qty(be_ev.qty), .in_side(be_ev.side),
+    .in_aux(be_ev.aux), .in_ts(be_ev.ts),
     .cfg_depth, .cfg_bucket_bits, .cfg_sec_we, .cfg_sec_addr, .cfg_sec_valid, .cfg_sec_slot,
     .cfg_slot_we, .cfg_slot_idx, .cfg_slot_valid, .cfg_slot_sec, .cfg_slot_tab, .cfg_slot_ch,
     .cfg_band_we, .cfg_band_tab, .cfg_band_idx, .cfg_band_valid, .cfg_band_lo, .cfg_band_upper, .cfg_band_step,
@@ -238,6 +288,6 @@ module omdc_top
     .cnt_side_mismatch, .cnt_bad_price, .cnt_market_orders, .cnt_table_full, .cnt_book_clears, .cnt_snapshots,
     .cnt_stash_used, .cnt_stash_high, .cnt_kicks, .cnt_busy_cycles);
 
-  assign idle = fe_idle && q_empty && !lost && be_idle;
+  assign idle = fe_idle && q_empty && !lost && rc_idle && be_idle;
 
 endmodule

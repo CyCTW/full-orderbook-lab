@@ -29,11 +29,13 @@
 // book's cache or stale flag changed. The snapshot output has no
 // backpressure (at most one record per cycle).
 //
-// Sequence Reset / DR / gaps walk the books (one per cycle, two when
-// clearing) and emit snapshots in slot order; clearing then scrubs the order
-// table, one bucket of each table per cycle (2^bucket_bits cycles). After
-// reset the engine zeroes its memories (INIT, 2^17 cycles) before accepting
-// configuration or events (idle low).
+// Sequence Reset / DR / gaps / recovery ops walk the books (one per cycle,
+// two when clearing) and emit snapshots in slot order. Clearing a slot
+// increments its generation: order table entries carry the generation they
+// were stored in and count only while it is current (no table scan). A quiet
+// channel (between RECOVERY begin and live) publishes nothing; RECOVERY live
+// publishes all its books. After reset the engine zeroes its memories (INIT,
+// 2^17 cycles) before accepting configuration or events (idle low).
 
 module book_engine
   import omdc_pkg::*;
@@ -128,6 +130,8 @@ module book_engine
   localparam int NBUCK   = 1 << BB_MAX;
   localparam int SI_W    = $clog2(NSTASH);
   localparam int MAXKICK = 16;                 // hwmodel kMaxKicks
+  localparam int GEN_W   = 12;                 // hwmodel kGenBits
+  localparam int NCHAN   = 1 << CH_W;
 
   // ---------------------------------------------------------------- types
   typedef struct packed {
@@ -140,6 +144,7 @@ module book_engine
     logic              market;
     logic [TB-1:0]     tick;
     logic [31:0]       qty;
+    logic [GEN_W-1:0]  gen;
   } ent_t;
   localparam int EW = $bits(ent_t);
 
@@ -162,8 +167,14 @@ module book_engine
 
   typedef enum logic [4:0] {
     S_INIT, S_IDLE, S_SEC, S_LOOK, S_DEC, S_INS, S_KICK, S_KRD, S_KCHK, S_LVL, S_LVL2, S_CACHE,
-    S_RF0, S_RF1, S_RF1B, S_RF2, S_RF3, S_PUB, S_MB1, S_MB2, S_MB3, S_SC1, S_SC2
+    S_RF0, S_RF1, S_RF1B, S_RF2, S_RF3, S_PUB, S_MB1, S_MB2, S_MB3
   } state_t;
+
+  typedef enum logic [1:0] { MB_STALE, MB_CLEAR, MB_FORCE } mb_mode_t;
+
+  // generations (per slot) and quiet channels
+  logic [GEN_W-1:0]  slot_gen [NSLOT];
+  logic              quiet [NCHAN];
 
   // ---------------------------------------------------------------- hashing (hwmodel h1 / h2)
   function automatic logic [31:0] fmix32(input logic [31:0] x0);
@@ -188,6 +199,12 @@ module book_engine
   function automatic ent_t way(input logic [4*EW-1:0] bkt, input logic [1:0] w);
     return ent_t'(bkt[EW*w +: EW]);
   endfunction
+  // an entry counts only while its generation is its slot's
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic logic live(input ent_t x);
+    return x.valid && x.gen == slot_gen[x.slot];
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
   function automatic logic [4*EW-1:0] put_way(input logic [4*EW-1:0] bkt, input logic [1:0] w, input ent_t x);
     logic [4*EW-1:0] r;
     r = bkt;
@@ -198,13 +215,13 @@ module book_engine
     logic [1:0] r;
     r = '0;
     for (int w = 3; w >= 0; w--)
-      if (!way(bkt, 2'(w)).valid) r = 2'(w);
+      if (!live(way(bkt, 2'(w)))) r = 2'(w);
     return r;
   endfunction
   function automatic logic [2:0] occupancy(input logic [4*EW-1:0] bkt);
     logic [2:0] r;
     r = '0;
-    for (int w = 0; w < 4; w++) r = r + {2'd0, way(bkt, 2'(w)).valid};
+    for (int w = 0; w < 4; w++) r = r + {2'd0, live(way(bkt, 2'(w)))};
     return r;
   endfunction
 
@@ -307,12 +324,10 @@ module book_engine
   logic              rf_all;     // cache side empty: search from the best end
   logic [WI_W-1:0]   rf_word;
   logic [TB-1:0]     rf_tick;
-  // book walk, scrub
+  // book walk
   logic [BK_W-1:0]   mb_book;
-  logic              mb_clear;
-  logic [BB_MAX:0]   sc_i;
-  logic              sc_rv;
-  logic [BB_MAX-1:0] sc_ri;
+  mb_mode_t          mb_mode;
+  logic              mb_quiet;   // the channel goes quiet when the walk ends (RECOVERY begin)
 
   wire [BK_W-1:0] book  = {slot, e_odd};
   wire [3:0]      depth = cfg_depth;
@@ -340,7 +355,7 @@ module book_engine
     for (int t = 0; t < 2; t++)
       for (int w = 0; w < 4; w++) begin
         x = way(t == 0 ? tab0_rd : tab1_rd, 2'(w));
-        if (!m_hit && x.valid && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
+        if (!m_hit && live(x) && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
           m_hit = 1'b1;
           m_t = 2'(t);
           m_w = 2'(w);
@@ -349,7 +364,7 @@ module book_engine
       end
     for (int i = 0; i < NSTASH; i++) begin
       x = st_e[i];
-      if (!m_hit && x.valid && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
+      if (!m_hit && live(x) && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
         m_hit = 1'b1;
         m_t = 2'd2;
         m_s = SI_W'(i);
@@ -359,7 +374,7 @@ module book_engine
     st_free = 1'b0;
     st_free_i = '0;
     for (int i = NSTASH - 1; i >= 0; i--)
-      if (!st_e[i].valid) begin
+      if (!live(st_e[i])) begin
         st_free = 1'b1;
         st_free_i = SI_W'(i);
       end
@@ -393,7 +408,7 @@ module book_engine
     logic [SI_W:0] r;
     r = '0;
     for (int i = NSTASH - 1; i >= 0; i--)
-      if (st_e[i].valid && (t ? st_h2[i] : st_h1[i]) == b) r = {1'b1, SI_W'(i)};
+      if (live(st_e[i]) && (t ? st_h2[i] : st_h1[i]) == b) r = {1'b1, SI_W'(i)};
     return r;
   endfunction
 
@@ -500,20 +515,11 @@ module book_engine
   wire [4*EW-1:0]   kr      = kt ? tab1_rd : tab0_rd;   // S_KCHK: table kt, bucket kb
   wire              kr_free = occupancy(kr) != 3'd4;
 
-  // scrub: entries of picked slots removed
-  function automatic logic [4*EW-1:0] scrub(input logic [4*EW-1:0] bkt);
-    logic [4*EW-1:0] r;
-    ent_t x;
-    r = bkt;
-    for (int w = 0; w < 4; w++) begin
-      x = way(bkt, 2'(w));
-      if (x.valid && picked(x.slot)) begin
-        x.valid = 1'b0;
-        r[EW*w +: EW] = x;
-      end
-    end
-    return r;
-  endfunction
+
+  always_comb begin
+    cnt_stash_used = '0;
+    for (int i = 0; i < NSTASH; i++) cnt_stash_used = cnt_stash_used + {31'd0, live(st_e[i])};
+  end
 
   assign in_ready = state == S_IDLE;
   assign idle = state == S_IDLE;
@@ -567,10 +573,6 @@ module book_engine
         tab0_ra = kx_b;
         tab1_ra = kx_b;
       end
-      S_SC1: begin
-        tab0_ra = sc_i[BB_MAX-1:0];
-        tab1_ra = sc_i[BB_MAX-1:0];
-      end
       S_MB1: cache_ra = mb_book;
       S_RF0: l0_ra = {lv_bs, rf_start[TB-1:6]};
       S_RF1: l0_ra = {lv_bs, rf_l1[WI_W-1:0]};
@@ -611,7 +613,8 @@ module book_engine
 
   task automatic mb_next();
     if (mb_book == BK_W'(NBOOK - 1)) begin
-      state <= mb_clear ? S_SC1 : S_IDLE;
+      if (mb_quiet) quiet[e_ch] <= 1'b1;
+      state <= S_IDLE;
     end else begin
       mb_book <= mb_book + 1'b1;
       state <= S_MB1;
@@ -635,9 +638,11 @@ module book_engine
         for (int b = 0; b < 16; b++) band_valid[t][b] <= 1'b0;
       for (int i = 0; i < NBOOK; i++) stale[i] <= 1'b0;
       for (int i = 0; i < NSTASH; i++) st_e[i].valid <= 1'b0;
+      for (int i = 0; i < NSLOT; i++) slot_gen[i] <= '0;
+      for (int i = 0; i < NCHAN; i++) quiet[i] <= 1'b0;
       {cnt_unsubscribed, cnt_adds, cnt_modifies, cnt_deletes, cnt_unknown_order, cnt_duplicate_add,
        cnt_side_mismatch, cnt_bad_price, cnt_market_orders, cnt_table_full, cnt_book_clears, cnt_snapshots,
-       cnt_stash_used, cnt_stash_high, cnt_kicks, cnt_busy_cycles} <= '0;
+       cnt_stash_high, cnt_kicks, cnt_busy_cycles} <= '0;
     end else begin
       // configuration
       if (cfg_slot_we) begin
@@ -698,13 +703,16 @@ module book_engine
             e_b0 <= bucket(in_k, 1'b0, bbits);
             e_b1 <= bucket(in_k, 1'b1, bbits);
             mb_book <= '0;
-            mb_clear <= in_op == OP_SEQ_RESET || (in_op == OP_DR && in_aux == 32'd1);
-            sc_i <= '0;
-            sc_rv <= 1'b0;
+            mb_mode <= (in_op == OP_SEQ_RESET || (in_op == OP_DR && in_aux == 32'd1) ||
+                        (in_op == OP_RECOVERY && in_aux == REC_CLEAR)) ? MB_CLEAR :
+                       (in_op == OP_RECOVERY && in_aux == REC_LIVE) ? MB_FORCE : MB_STALE;
+            mb_quiet <= in_op == OP_RECOVERY && in_aux == REC_BEGIN;
+            if (in_op == OP_RECOVERY && in_aux == REC_LIVE) quiet[in_ch] <= 1'b0;
             case (in_op)
               OP_ADD, OP_ADD_ODD, OP_MODIFY, OP_DELETE, OP_DELETE_ODD: state <= S_SEC;
               OP_SEQ_RESET, OP_GAP, OP_MALFORMED: state <= S_MB1;
               OP_DR: if (in_aux == 32'd1 || in_aux == 32'd2) state <= S_MB1;
+              OP_RECOVERY: if (in_aux == REC_BEGIN || in_aux == REC_CLEAR || in_aux == REC_LIVE) state <= S_MB1;
               default: ;
             endcase
           end
@@ -759,7 +767,8 @@ module book_engine
               stale_new <= 1'b1;
             end else begin
               kx <= '{valid: 1'b1, sec: e_sec[16:0], odd: e_odd, id: e_id, slot: slot, side: e_side == 16'd1,
-                      market: e_price == 32'd0, tick: e_price == 32'd0 ? '0 : pr_tick[TB-1:0], qty: e_qty};
+                      market: e_price == 32'd0, tick: e_price == 32'd0 ? '0 : pr_tick[TB-1:0], qty: e_qty,
+                      gen: slot_gen[slot]};
               lv_side <= e_side == 16'd1;
               lv_tick <= pr_tick[TB-1:0];
               lv_dq_add <= {12'd0, e_qty};
@@ -791,13 +800,11 @@ module book_engine
             ne.valid = !del;
             if (hit_t == 2'd2) begin
               st_e[hit_s] <= ne;
-              if (del) cnt_stash_used <= cnt_stash_used - 32'd1;
             end else begin
               dp = drain_pick(hit_t[0], hit_t[0] ? e_b1 : e_b0);
               if (del && dp[SI_W]) begin
                 ne = st_e[dp[SI_W-1:0]];
                 st_e[dp[SI_W-1:0]].valid <= 1'b0;
-                cnt_stash_used <= cnt_stash_used - 32'd1;
               end
               if (hit_t[0]) begin
                 tab1_we <= 1'b1;
@@ -879,7 +886,6 @@ module book_engine
             st_e[st_free_q] <= kx;
             st_h1[st_free_q] <= kx_h1;
             st_h2[st_free_q] <= kx_h2;
-            cnt_stash_used <= cnt_stash_used + 32'd1;
             stored();
           end else begin
             state <= S_KICK;
@@ -961,7 +967,7 @@ module book_engine
           cache_wa <= book;
           cache_wd <= cur_c;
           stale[book] <= stale_new;
-          if (cur_c != old_c || stale_new != stale_old) emit(slot, e_odd, cur_c, stale_new);
+          if ((cur_c != old_c || stale_new != stale_old) && !quiet[slot_ch[slot]]) emit(slot, e_odd, cur_c, stale_new);
           state <= S_IDLE;
         end
 
@@ -972,7 +978,11 @@ module book_engine
         end
 
         S_MB2: begin
-          if (mb_clear) begin
+          if (mb_mode == MB_FORCE) begin  // RECOVERY live: publish as is
+            emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);
+            mb_next();
+          end else if (mb_mode == MB_CLEAR) begin
+            if (!mb_book[0]) slot_gen[mb_book[BK_W-1:1]] <= slot_gen[mb_book[BK_W-1:1]] + 1'b1;
             cache_we <= 1'b1;
             cache_wa <= mb_book;
             cache_wd <= '0;
@@ -981,11 +991,12 @@ module book_engine
             l1_wa <= {mb_book, 1'b0};
             l1_wd <= '0;
             cnt_book_clears <= cnt_book_clears + 32'd1;
-            if (cache_rd != '0 || stale[mb_book]) emit(mb_book[BK_W-1:1], mb_book[0], '0, 1'b0);
+            if ((cache_rd != '0 || stale[mb_book]) && !quiet[slot_ch[mb_book[BK_W-1:1]]])
+              emit(mb_book[BK_W-1:1], mb_book[0], '0, 1'b0);
             state <= S_MB3;
           end else begin
             stale[mb_book] <= 1'b1;
-            if (!stale[mb_book]) emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, 1'b1);
+            if (!stale[mb_book] && !quiet[slot_ch[mb_book[BK_W-1:1]]]) emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, 1'b1);
             mb_next();
           end
         end
@@ -995,34 +1006,6 @@ module book_engine
           l1_wa <= {mb_book, 1'b1};
           l1_wd <= '0;
           mb_next();
-        end
-
-        // ------------------------------------------------------------ scrub the order table after clearing
-        S_SC1: begin  // read bucket sc_i, write back bucket sc_i - 1
-          if (sc_rv) begin
-            tab0_we <= 1'b1;
-            tab0_wa <= sc_ri;
-            tab0_wd <= scrub(tab0_rd);
-            tab1_we <= 1'b1;
-            tab1_wa <= sc_ri;
-            tab1_wd <= scrub(tab1_rd);
-          end
-          sc_ri <= sc_i[BB_MAX-1:0];
-          sc_rv <= sc_i < (BB_MAX+1)'(1 << bbits);
-          if (sc_i == (BB_MAX+1)'(1 << bbits)) state <= S_SC2;
-          else sc_i <= sc_i + 1'b1;
-        end
-
-        S_SC2: begin
-          logic [31:0] n;
-          n = cnt_stash_used;
-          for (int i = 0; i < NSTASH; i++)
-            if (st_e[i].valid && picked(st_e[i].slot)) begin
-              st_e[i].valid <= 1'b0;
-              n = n - 32'd1;
-            end
-          cnt_stash_used <= n;
-          state <= S_IDLE;
         end
 
         default: state <= S_IDLE;

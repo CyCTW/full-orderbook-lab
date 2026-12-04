@@ -446,6 +446,28 @@ void directed() {
   d.aux = 1;
   add(d);
   add(ev(Op::Add, 0, 5, 50, 9000, 5, 0));
+  Event rc;
+  rc.op = Op::Recovery;  // channel 0: stale, then quiet
+  rc.ch = 0;
+  rc.aux = hwmodel::kRecBegin;
+  add(rc);
+  add(ev(Op::Add, 0, 5, 51, 9010, 5, 0));       // quiet: updated, not published
+  add(ev(Op::Add, 1, 7, 8, 500, 2, 0));         // channel 1 still publishes
+  rc.aux = hwmodel::kRecClear;                           // generation step: orders gone without a scrub
+  add(rc);
+  add(ev(Op::Add, 0, 5, 50, 9000, 6, 0));       // same id again: not a duplicate
+  add(ev(Op::Delete, 0, 5, 51, 0, 0, 0));       // gone with the clear: unknown
+  add(ev(Op::AddOdd, 0, 5, 2, 9900, 3, 0));
+  add(rc);                                      // a second clear while quiet
+  add(ev(Op::Add, 0, 5, 52, 9020, 4, 1));
+  rc.aux = hwmodel::kRecLive;                            // publish every book of channel 0
+  add(rc);
+  add(rc);                                      // live again: published again
+  rc.aux = 7;                                   // unknown recovery op: ignored
+  add(rc);
+  rc.aux = hwmodel::kRecClear;                           // clear while live: published
+  add(rc);
+  add(ev(Op::Add, 0, 5, 50, 9000, 5, 0));
   r.ch = 3;  // channel without books
   add(r);
   std::uint32_t seq = 1;
@@ -454,8 +476,8 @@ void directed() {
     e.ts = 1000 + 7 * e.seq;
   }
   const RunStats st = run("directed", cfg, v);
-  TB_CHECK(st.c.bad_price == 7 && st.c.unsubscribed == 3 && st.c.duplicate_add == 2 && st.c.unknown_order == 4 &&
-           st.c.side_mismatch == 1 && st.c.market_orders == 1 && st.c.book_clears == 4 + 8);
+  TB_CHECK(st.c.bad_price == 7 && st.c.unsubscribed == 3 && st.c.duplicate_add == 2 && st.c.unknown_order == 5 &&
+           st.c.side_mismatch == 1 && st.c.market_orders == 1 && st.c.book_clears == 4 + 8 + 3 * 4);
 }
 
 // ---------------------------------------------------------------- synthetic sessions
@@ -587,8 +609,12 @@ std::vector<Event> random_events(const RandomCfg& rc, const EngineCfg& cfg, std:
     const double r = std::uniform_real_distribution<double>(0, 1)(rng);
     const bool want_add = live.size() < rc.live_target ? r < 0.6 : r < 0.4;
     if (p(rc.clear_prob)) {
-      const auto k = u(4);
-      if (k == 0) {
+      const auto k = u(6);
+      if (k >= 4) {  // recovery op on a channel: begin (stale + quiet), clear, live (force publish)
+        e.op = Op::Recovery;
+        e.ch = static_cast<std::uint32_t>(u(4));
+        e.aux = static_cast<std::uint32_t>(1 + u(3));
+      } else if (k == 0) {
         e.op = Op::SeqReset;
         e.ch = static_cast<std::uint32_t>(u(3));
       } else if (k == 1) {
@@ -599,7 +625,7 @@ std::vector<Event> random_events(const RandomCfg& rc, const EngineCfg& cfg, std:
         e.ch = static_cast<std::uint32_t>(u(3));
         e.sec = e.seq + 5;
       }
-      if (e.op == Op::SeqReset || (e.op == Op::Dr && e.aux == 1)) {  // orders of cleared books are gone
+      if (e.op == Op::SeqReset || (e.op == Op::Dr && e.aux == 1) || (e.op == Op::Recovery && e.aux == hwmodel::kRecClear)) {  // orders of cleared books are gone
         std::set<std::uint32_t> gone;
         for (const auto& s : cfg.secs)
           if (e.op == Op::Dr || s.ch == e.ch) gone.insert(s.sec);

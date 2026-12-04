@@ -1,10 +1,13 @@
 // tb_omdc_top: the whole RTL path (hw/rtl/omdc_top.sv: MAC frames -> front
-// end -> event FIFO -> book engine) against the C++ chain omdc::Arbiter ->
-// hwmodel::OmdcEventSink -> hwmodel::BookEngine, snapshot by snapshot.
+// end -> event FIFO -> refresh recovery -> book engine) against the C++ chain
+// omdc::Arbiter -> hwmodel::OmdcEventSink -> hwmodel::Recovery ->
+// hwmodel::BookEngine, snapshot by snapshot. With a refresh channel (channel
+// 1, recovery pair 1 -> 0) the books recover from gaps and late joins.
 //
 //   serial      one frame at a time, everything idle in between: the
 //               snapshot streams must be identical, every field included
-//               (one line; two lossy lines with real gaps)
+//               (one line; two lossy lines with real gaps; with a refresh
+//               channel: real gaps, a late join, a lossy refresh channel)
 //   line rate   both MAC ports driven at 10GbE line rate with the capture's
 //               time offsets (rx time = arrival on the wire, as in
 //               tb_omdc_frontend): identical snapshots except the timestamp
@@ -12,7 +15,10 @@
 //   overload    the book engine held (cfg_pause) for a while at line rate:
 //               the event FIFO fills and drops events; the snapshots up to
 //               the all-books-stale marker must equal the model's, every book
-//               that published must end up stale, nothing hangs
+//               that published must end up stale, nothing hangs; with a
+//               refresh channel the marker starts a recovery instead: every
+//               valid snapshot must equal the lossless book after the same
+//               message, and the books must end valid and equal to it
 //
 //   tb_omdc_top [--quick]
 
@@ -31,6 +37,7 @@
 #include "Vomdc_top.h"
 #include "obl/hwmodel/book_engine.hpp"
 #include "obl/hwmodel/omdc_events.hpp"
+#include "obl/hwmodel/recovery.hpp"
 #include "obl/omdc/decoder.hpp"
 #include "obl/sim/generator.hpp"
 
@@ -48,6 +55,7 @@ constexpr int kTickBits = 15;            // TB
 constexpr int kDmax = 10;                // DMAX
 constexpr std::uint64_t kHoldNs = 50'000;
 constexpr std::uint64_t kDedupNs = 1'000'000'000;
+constexpr std::size_t kRecBuffer = 4096;  // 2^REC_AW
 
 int g_failures = 0;
 
@@ -116,7 +124,14 @@ struct XdpCapture {
   void packet(std::uint64_t ts, const std::uint8_t* p, std::size_t n) { packets.push_back({ts, {p, p + n}}); }
 };
 
-std::vector<Dg> synth(std::uint64_t messages, std::uint64_t seed, const tools::OmdcLineConfig& lc) {
+struct RefreshCfg {
+  bool on = false;          // refresh channel 1 (line A only)
+  double drop = 0;          // per refresh packet: lost
+  double late = 0;          // fraction of the real-time datagrams missed at the start
+};
+
+std::vector<Dg> synth(std::uint64_t messages, std::uint64_t seed, const tools::OmdcLineConfig& lc,
+                      const RefreshCfg& rf = {}) {
   sim::GenConfig cfg;
   cfg.symbols = 40;
   cfg.messages = messages;
@@ -132,10 +147,28 @@ std::vector<Dg> synth(std::uint64_t messages, std::uint64_t seed, const tools::O
   std::vector<Dg> dgs;
   CaptureOut out{&dgs};
   tools::OmdcLines<CaptureOut> lines(out, lc);
+  tools::OmdcLineConfig rcfg;
+  rcfg.first_line = 2;
+  rcfg.drop_both = rf.drop;
+  rcfg.seed = seed * 13 + 5;
+  tools::OmdcLines<CaptureOut> refresh(out, rcfg);
   tools::XdpToOmdc<tools::OmdcLines<CaptureOut>> tr(lines);
+  if (rf.on) {
+    tools::OmdcRefreshConfig rc;
+    rc.every = 3'000;
+    rc.msgs_per_batch = 40;
+    tr.enable_refresh(refresh, rc);
+  }
   for (const auto& [ts, b] : xdp.packets) tr.packet(ts, b.data(), b.size());
   tr.finish();
   std::stable_sort(dgs.begin(), dgs.end(), [](const Dg& a, const Dg& b) { return a.ts < b.ts; });
+  if (rf.late > 0) {  // the receiver starts late: real-time datagrams before the cut are never seen
+    std::size_t rt = 0;
+    for (const Dg& d : dgs) rt += d.ch == 0;
+    const auto cut = static_cast<std::size_t>(rf.late * static_cast<double>(rt));
+    std::size_t k = 0;
+    std::erase_if(dgs, [&](const Dg& d) { return d.ch == 0 && k++ < cut; });
+  }
   sim::Rng rng(seed * 31 + 1);
   for (auto& d : dgs) d.vlan = rng.chance(0.3);
   return dgs;
@@ -155,11 +188,13 @@ struct SecDefs : omdc::NullVisitor {
 struct BookCfg {
   int depth = 5;
   int bucket_bits = 12;
+  bool refresh = false;     // recovery pair 0: refresh channel 1 -> channel 0
+  bool late_join = true;
   std::vector<std::pair<std::uint32_t, std::uint32_t>> secs;  // (slot, SecurityCode), table 0, channel 0
 };
 
 // Every other security of the session subscribed.
-BookCfg book_cfg(const std::vector<Dg>& dgs, int depth) {
+BookCfg book_cfg(const std::vector<Dg>& dgs, int depth, bool refresh = false) {
   SecDefs defs;
   omdc::ArbiterConfig ac;
   ac.hold_ns = kHoldNs;
@@ -168,6 +203,7 @@ BookCfg book_cfg(const std::vector<Dg>& dgs, int depth) {
   arb.finish(defs);
   BookCfg c;
   c.depth = depth;
+  c.refresh = refresh;
   std::uint32_t slot = 0, k = 0;
   for (const auto sec : defs.secs)
     if (k++ % 2 == 0 && slot < kSlots) c.secs.push_back({slot++, sec});
@@ -176,7 +212,7 @@ BookCfg book_cfg(const std::vector<Dg>& dgs, int depth) {
 
 // The C++ chain. Datagrams in the given order with their timestamps.
 std::vector<Snapshot> model_run(const std::vector<Dg>& dgs, const std::vector<std::size_t>& order, const BookCfg& bc,
-                                hwmodel::Counters* counters) {
+                                hwmodel::Counters* counters, hwmodel::RecoveryCounters* rcounters = nullptr) {
   hwmodel::Config cfg;
   cfg.depth = bc.depth;
   cfg.slots = kSlots;
@@ -186,7 +222,11 @@ std::vector<Snapshot> model_run(const std::vector<Dg>& dgs, const std::vector<st
   eng.set_spread_table(0, hwmodel::HwSpread::from(kUniformCent));
   for (const auto& [slot, sec] : bc.secs) eng.set_security(slot, sec, 0, 0);
   std::vector<Snapshot> out;
-  auto sink = [&](const Event& e) { eng.on_event(e, [&](const Snapshot& s) { out.push_back(s); }); };
+  hwmodel::Recovery rec(kRecBuffer, bc.late_join);
+  if (bc.refresh) rec.set_refresh(0, 1, 0);
+  auto sink = [&](const Event& e) {
+    rec.on_event(e, [&](const Event& x) { eng.on_event(x, [&](const Snapshot& s) { out.push_back(s); }); });
+  };
   hwmodel::OmdcEventSink<decltype(sink)> es(sink);
   omdc::ArbiterConfig ac;
   ac.hold_ns = kHoldNs;
@@ -199,6 +239,7 @@ std::vector<Snapshot> model_run(const std::vector<Dg>& dgs, const std::vector<st
   }
   arb.finish(es);
   if (counters) *counters = eng.counters();
+  if (rcounters) *rcounters = rec.counters();
   return out;
 }
 
@@ -238,21 +279,33 @@ struct Rtl {
     t->cfg_pause = 0;
     t->cfg_depth = static_cast<std::uint8_t>(bc.depth);
     t->cfg_bucket_bits = static_cast<std::uint8_t>(bc.bucket_bits);
+    t->cfg_late_join = bc.late_join;
+    t->cfg_rec_we = 0;
     for (int i = 0; i < 4; ++i) tick();
     t->rst = 0;
     run_until_idle(300'000);  // the book engine zeroes its memories first
     unsigned idx = 0;
-    for (std::uint8_t line = 0; line < 2; ++line) {  // channel 0
-      t->tab_we = 1;
-      t->tab_idx = idx++;
-      t->tab_valid = 1;
-      t->tab_ip = group_of(0, line);
-      t->tab_port = port_of(0);
-      t->tab_ch = 0;
-      t->tab_line = line;
-      tick();
-    }
+    for (std::uint32_t ch = 0; ch < 2; ++ch)  // channel 0; channel 1: refresh
+      for (std::uint8_t line = 0; line < 2; ++line) {
+        t->tab_we = 1;
+        t->tab_idx = idx++;
+        t->tab_valid = 1;
+        t->tab_ip = group_of(ch, line);
+        t->tab_port = port_of(ch);
+        t->tab_ch = static_cast<std::uint8_t>(ch);
+        t->tab_line = line;
+        tick();
+      }
     t->tab_we = 0;
+    if (bc.refresh) {
+      t->cfg_rec_we = 1;
+      t->cfg_rec_idx = 0;
+      t->cfg_rec_valid = 1;
+      t->cfg_rec_refresh = 1;
+      t->cfg_rec_rt = 0;
+      tick();
+      t->cfg_rec_we = 0;
+    }
     const hwmodel::HwSpread h = hwmodel::HwSpread::from(kUniformCent);
     for (int b = 0; b < hwmodel::kMaxBands; ++b) {
       const auto& d = h.band[static_cast<std::size_t>(b)];
@@ -406,16 +459,23 @@ void report(const char* name, const Rtl& rtl, std::size_t dgs, std::size_t snaps
               "engine busy %.1f%% of cycles\n",
               t.cnt_fifo_overflows, t.cnt_messages, t.cnt_gaps, t.cnt_ev_queued, t.cnt_ev_dropped, t.cnt_ev_markers, t.ev_fifo_high,
               100.0 * t.cnt_busy_cycles / std::max<std::uint64_t>(1, rtl.cycles));
+  if (t.cnt_rec_recovered || t.cnt_rec_late_joins || t.cnt_rec_gaps || t.cnt_rec_drs)
+    std::printf("      recovered %u (late %u, gaps %u, DR %u), snapshots complete %u, too old %u, broken %u, "
+                "refresh orders applied %u, buffered %u, replayed %u, restarts %u\n",
+                t.cnt_rec_recovered, t.cnt_rec_late_joins, t.cnt_rec_gaps, t.cnt_rec_drs, t.cnt_rec_snapshots_complete,
+                t.cnt_rec_snapshots_too_old, t.cnt_rec_snapshots_broken, t.cnt_rec_refresh_applied, t.cnt_rec_buffered,
+                t.cnt_rec_buffered_applied, t.cnt_rec_buffer_restarts);
 }
 
 // ---------------------------------------------------------------- scenarios
 
-void serial(const char* name, const std::vector<Dg>& dgs, int depth) {
-  const BookCfg bc = book_cfg(dgs, depth);
+void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refresh = false) {
+  const BookCfg bc = book_cfg(dgs, depth, refresh);
   std::vector<std::size_t> order(dgs.size());
   for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
   hwmodel::Counters mc;
-  const auto want = model_run(dgs, order, bc, &mc);
+  hwmodel::RecoveryCounters rc;
+  const auto want = model_run(dgs, order, bc, &mc, &rc);
   Rtl rtl(bc);
   for (const Dg& d : dgs) {
     rtl.queue(d.line, make_frame(d), d.ts, 3);
@@ -427,16 +487,25 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth) {
   TB_CHECK(rtl.t->cnt_ev_dropped == 0);
   TB_CHECK(rtl.t->cnt_adds == static_cast<std::uint32_t>(mc.adds) &&
            rtl.t->cnt_deletes == static_cast<std::uint32_t>(mc.deletes) &&
-           rtl.t->cnt_snapshots == static_cast<std::uint32_t>(mc.snapshots));
+           rtl.t->cnt_snapshots == static_cast<std::uint32_t>(mc.snapshots) &&
+           rtl.t->cnt_book_clears == static_cast<std::uint32_t>(mc.book_clears));
+  TB_CHECK(rtl.t->cnt_rec_recovered == rc.recovered && rtl.t->cnt_rec_late_joins == rc.late_joins &&
+           rtl.t->cnt_rec_gaps == rc.gaps && rtl.t->cnt_rec_snapshots_too_old == rc.snapshots_too_old &&
+           rtl.t->cnt_rec_snapshots_broken == rc.snapshots_broken &&
+           rtl.t->cnt_rec_refresh_applied == rc.refresh_applied && rtl.t->cnt_rec_buffered == rc.buffered &&
+           rtl.t->cnt_rec_buffered_applied == rc.buffered_applied &&
+           rtl.t->cnt_rec_buffered_discarded == rc.buffered_discarded &&
+           rtl.t->cnt_rec_buffer_restarts == rc.buffer_restarts);
+  if (refresh) TB_CHECK(rc.recovered > 0 && (rtl.t->rec_live & 1u));
   report(name, rtl, dgs.size(), want.size(), ok);
 }
 
 // Both ports at line rate. `compress` divides the capture's time offsets;
 // `pause` > 0 holds the book engine from cycle `pause` to cycle 6 * `pause`.
 void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uint64_t compress,
-               std::uint64_t pause = 0) {
+               std::uint64_t pause = 0, bool refresh = false) {
   const bool overload = pause > 0;
-  const BookCfg bc = book_cfg(dgs, depth);
+  const BookCfg bc = book_cfg(dgs, depth, refresh);
   const std::size_t n = dgs.size();
   const std::uint64_t t0 = dgs.empty() ? 0 : dgs.front().ts;
   std::vector<Dg> w = dgs;
@@ -476,7 +545,51 @@ void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uin
   bool ok;
   if (!overload) {
     ok = compare(name, want, rtl.out, false);
-    TB_CHECK(rtl.t->cnt_ev_dropped == 0 && rtl.t->cnt_fifo_overflows == 0);
+    // With a refresh channel on port A the bursts (a refresh batch right after
+    // each real-time packet) can exceed the front end: a refused frame must
+    // then not matter (its copy came on line B, or the refresh channel was not
+    // in use) -- the snapshots above are compared against a model that saw it.
+    TB_CHECK(rtl.t->cnt_ev_dropped == 0 && (refresh || rtl.t->cnt_fifo_overflows == 0));
+  } else if (refresh) {
+    // The marker started a recovery. `want` (no overload, no real gaps) is the
+    // lossless book: every valid RTL snapshot must equal it after the same
+    // real-time message, and every book must end valid and equal to it.
+    std::map<std::uint32_t, std::vector<std::size_t>> ref_of;  // slot*2+odd -> indices into want
+    for (std::size_t i = 0; i < want.size(); ++i) ref_of[want[i].slot * 2 + (want[i].odd ? 1 : 0)].push_back(i);
+    const auto same = [](const Snapshot& a, const Snapshot& b) {
+      return a.nb == b.nb && a.na == b.na && a.bid == b.bid && a.ask == b.ask;
+    };
+    std::size_t valid = 0, wrong = 0;
+    std::map<std::uint32_t, Snapshot> last;
+    for (const Snapshot& s : rtl.out) {
+      const std::uint32_t b = s.slot * 2 + (s.odd ? 1 : 0);
+      last[b] = s;
+      if (s.stale) continue;
+      ++valid;
+      Snapshot w;  // empty if nothing published yet (the marker and RECOVERY live publish every book)
+      if (const auto r = ref_of.find(b); r != ref_of.end())
+        for (const std::size_t i : r->second) {
+          if (want[i].seq > s.seq) break;
+          w = want[i];
+        }
+      if (!same(s, w) && wrong++ < 3)
+        std::fprintf(stderr, "%s: slot %u odd %d seq %u differs from the lossless book\n", name, s.slot, s.odd, s.seq);
+    }
+    std::size_t end_bad = 0;
+    for (const auto& [b, idx] : ref_of) {
+      const Snapshot& w = want[idx.back()];
+      const auto it = last.find(b);
+      if (it == last.end() || !same(it->second, w) || (it->second.stale && !w.stale)) ++end_bad;
+    }
+    ok = wrong == 0 && end_bad == 0 && rtl.t->cnt_ev_dropped > 0 && rtl.t->cnt_ev_markers > 0 &&
+         rtl.t->cnt_rec_drs > 0 && rtl.t->cnt_rec_recovered > 0 && (rtl.t->rec_live & 1u) && !rtl.stuck;
+    if (!ok) {
+      std::fprintf(stderr, "%s: dropped %u, markers %u, recovered %u, live %u, wrong snapshots %zu, books ending wrong %zu\n",
+                   name, rtl.t->cnt_ev_dropped, rtl.t->cnt_ev_markers, rtl.t->cnt_rec_recovered, rtl.t->rec_live, wrong,
+                   end_bad);
+      ++g_failures;
+    }
+    std::printf("      %zu valid snapshots, all equal to the lossless book\n", valid);
   } else {
     // Events were lost. Up to the marker (a DR snapshot) the RTL saw exactly
     // the model's events; afterwards every book that published must be stale.
@@ -516,7 +629,8 @@ void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uin
     }
   }
   report(name, rtl, n, overload ? rtl.out.size() : want.size(), ok,
-         overload ? "same until the marker, then stale" : "identical (but ts)");
+         !overload ? "identical (but ts)"
+                   : (refresh ? "recovered from the refresh channel" : "same until the marker, then stale"));
 }
 
 }  // namespace
@@ -553,6 +667,35 @@ int main(int argc, char** argv) {
     line_rate("line rate, A+B", dgs, 5, 1);
     line_rate("line rate, A+B, depth 10", dgs, 10, 1);
     line_rate("overload: engine held", dgs, 5, 1, 50'000);
+  }
+  {
+    tools::OmdcLineConfig lc;
+    lc.line_b = true;
+    lc.drop_a = 0.03;
+    lc.drop_b = 0.03;
+    lc.drop_both = 0.002;
+    lc.seed = 9;
+    RefreshCfg rf;
+    rf.on = true;
+    serial("serial, refresh, real gaps", synth(msgs, 6, lc, rf), 5, true);
+    rf.late = 0.3;
+    rf.drop = 0.002;
+    serial("serial, refresh, late, lossy", synth(msgs, 7, lc, rf), 5, true);
+  }
+  {
+    tools::OmdcLineConfig lc;
+    lc.line_b = true;
+    lc.skew_ns = 300;
+    lc.drop_a = 0.04;
+    lc.drop_b = 0.04;
+    lc.drop_both = 0.002;
+    lc.seed = 78;
+    lc.b_same_framing = true;
+    RefreshCfg rf;
+    rf.on = true;
+    line_rate("line rate, refresh, real gaps", synth(msgs, 8, lc, rf), 5, 1, 0, true);
+    lc.drop_a = lc.drop_b = lc.drop_both = 0;  // the model's books are the lossless ones
+    line_rate("overload, refresh", synth(msgs, 9, lc, rf), 5, 1, 50'000, true);
   }
   if (g_failures) {
     std::printf("tb_omdc_top: %d FAILURE(S)\n", g_failures);
