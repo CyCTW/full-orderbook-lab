@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Checks the RTL testbenches themselves: plants one bug at a time in hw/rtl/,
-rebuilds the testbench of that file (book_engine.sv: tb_book_engine, the
-front end: tb_omdc_frontend) and expects `<tb> --quick` to fail.
+rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
+omdc_top.sv: tb_omdc_top, the front end: tb_omdc_frontend) and expects
+`<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book]   (default: build, both)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|top]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -92,9 +93,16 @@ MUTATIONS = [
      "if (!stale[mb_book]) emit(", "if (!stale[mb_book] || mb_book[0]) emit("),
     ("scrub misses the last bucket", "book_engine.sv",
      "sc_rv <= sc_i < (BB_MAX+1)'(1 << bbits);", "sc_rv <= sc_i + 1'b1 < (BB_MAX+1)'(1 << bbits);"),
+    # integration
+    ("event FIFO filters out gaps", "omdc_top.sv",
+     "ev_op == OP_DR || ev_op == OP_GAP ||", "ev_op == OP_DR ||"),
+    ("a drop is not remembered (no marker)", "omdc_top.sv",
+     "        lost <= 1'b1;\n", "        lost <= lost;\n"),
+    ("marker carries DR status 1 (clear) instead of 2", "omdc_top.sv",
+     "marker = '{op: OP_DR, aux: 32'd2", "marker = '{op: OP_DR, aux: 32'd1"),
 ]
 
-TB_OF = {"book_engine.sv": "tb_book_engine"}
+TB_OF = {"book_engine.sv": "tb_book_engine", "omdc_top.sv": "tb_omdc_top"}
 
 
 def target(f):
@@ -112,10 +120,10 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "top") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
-    muts = [m for m in MUTATIONS
-            if only is None or (only == "book") == (target(m[1]) == "tb_book_engine")]
+    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "top": "tb_omdc_top"}.get(only)
+    muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
     originals = {f: (RTL / f).read_text() for f in {m[1] for m in muts}}
     survived = 0
     try:

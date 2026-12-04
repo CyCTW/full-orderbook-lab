@@ -210,12 +210,82 @@ RTL 與 C++ 的刻意差異：訊息結構錯誤（MsgSize < 4、超出 PktSize�
 
 資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36），FIFO 每埠約 2 個 BRAM36。
 尚未做：合成與時序收斂（slot 搜尋是對全部 slot 的組合邏輯，頻道多時要改成每頻道維護最小值）、MAC/PCS 與 CDC、DMA、
-頻道 kind（refresh / DR / 零股）、spread table 換算（§4.6）、簿引擎（第 3 階段）。
+頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
 
 ```bash
 # 需要 Verilator（5.020 測過）；找不到時 CMake 自動略過（-DOBL_WITH_RTL=OFF 可關掉）
 ./build/tb_omdc_frontend           # 完整版；--quick 是 ctest 用的較小版本
 python3 hw/tb/mutation_check.py    # 植入錯誤檢查（約 2 分鐘）
+```
+
+## OMD-C 簿引擎（`include/obl/hwmodel/`、`hw/rtl/book_engine.sv`、`hw/rtl/omdc_top.sv`）
+
+規劃文件的第 3 階段：正規化事件 → 每檔證券（整股簿＋零股簿）的前 N 檔價位快照。
+**硬體不維護價位內的排隊順序**：每個價位只記「總量＋筆數」，用逐筆委託（L3）訊息組出價量書。
+OMD-C 的 Modify/Delete 只帶 OrderId、不帶價格，所以一定要有委託表（OrderId → 方向、價位、剩餘量）；能省的是佇列。
+（軟體端同樣取捨的效能比較見結果 10。）
+
+**規格：`hwmodel::BookEngine`**（`include/obl/hwmodel/book_engine.hpp`）是位元精確的 C++ 模型，RTL 逐筆照它做：
+
+| 部分 | 內容 |
+|---|---|
+| 證券表 | SecurityCode（17 bit）→ slot；slot → {SecurityCode、spread table、頻道} |
+| 價格 ↔ tick | 每張 spread table 最多 16 段；除法用倒數乘法 `(x·⌈2³²/step⌉) >> 32`，不在格點上、超出表、tick ≥ 2^tick_bits 都是 bad price |
+| 委託表 | 兩張 2^B bucket × 4 way 的 cuckoo 表＋16 格 stash；hash 用 murmur3 fmix32；插入選較空的 bucket，兩邊都滿時做最多 16 次 kick（被踢的 way 由一個不歸零的計數器決定，完全可重現），還沒地方就進 stash；刪除時 stash 裡屬於該 bucket 的最低一筆搬回來（stash 會自己排空） |
+| 價位 | 每邊每 tick 一格 {總量 mod 2^44、筆數 mod 2^20}；價格 0 是市價單：存進委託表、不上價位 |
+| 事件 | Add/Add Odd、Modify（只有整股）、Delete/Delete Odd、Sequence Reset（清該頻道所有簿）、DR（1 清全部、2 全部 stale）、gap / malformed（該頻道 stale）；重複單、未知單、bad price、表滿都把該簿標 stale |
+| 發佈 | 每個事件之後，前 N 檔或 stale 旗標有變的簿各發一筆快照（slot 由小到大、整股先於零股），沒變不發 |
+
+`tests/test_hwmodel.cpp`：Part A 價位表全部價格的 tick 換算、定向規則、委託表容量（負載 80% 長時間 churn 沒有拒收、stash 最高 2；
+90% 開始拒收），以及對軟體 L3 簿（`MapStdBook` + `BookAdapter`）的差分測試：合成 OMD-C session（單線、A+B 且 A 掉 3%）、深度 5／10，
+**71,782 與 84,058 筆快照完全相同**。
+
+**RTL：`book_engine.sv`**。一次處理一個事件（不需要 forwarding）：
+
+```
+IDLE → SEC（證券表）→ LOOK（兩個 bucket＋stash 比對、價格段）→ DEC（決定、委託表寫回、stash 排空）
+     → [INS / KICK…] → LVL → LVL2（價位 RMW、L0/L1 bitmap）→ CACHE（前 N 快取更新）→ [RF0…RF3 補位] → PUB（寫回、發佈）
+```
+
+- 每邊價位：價位梯（每 tick {量, 筆數}）＋兩層 bitmap（L0：每 64 tick 一個 word；L1：哪些 L0 word 非空）。
+  清簿只清 L1（lazy clear），L1 為 0 的 L0 word 與價位梯一律視為空。
+- 每本簿一份前 N 快取（{tick, 價格, 量, 筆數}，就是上次發佈的內容）：新價位直接插入；快取滿時某檔被清空，
+  就從 bitmap 找下一檔補上（同一個 L0 word → 否則 L1 最近的 word → 價位梯），最多 4 拍。
+- 清簿：逐簿走一遍發快照，再掃整張委託表移除該頻道的委託（每拍一個 bucket，2^B 拍）。量產版應改用世代編號（§6）。
+- 每個事件的拍數：訂閱的委託事件約 9 拍（加補位 4 拍、每次 kick 3 拍），未訂閱的 2 拍；合成 session 平均 **4.8 拍／事件**。
+
+驗證（`hw/tb/tb_book_engine.cpp`）：同一組設定與事件同時餵給 RTL 與 `hwmodel`，**快照序列（每個欄位、順序）與 15 個計數器完全相同**：
+
+- 定向：上述每一條規則（含價格表上下界、段邊界、tick 2^15、SecurityCode ≥ 2^17 的別名、忽略的 op）；
+- 隨機：Part A 多段價位表與寬幅一分錢表、價格跨段且分散（bitmap 跨 word 搜尋）、極小委託表（2×8／2×16 bucket：大量 kick、stash 滿、表滿）、
+  未知／重複單、方向不符、清簿與 stale；
+- 合成 OMD-C session（經 `omdc::Arbiter`、單線與兩線有 gap），深度 1／3／5／10。
+- 植入錯誤：插入平手的選邊、最低空 way、kick 計數、kick 上限、第二個 hash 常數、stash 排空與其順序、價格段上界、tick 範圍、
+  SecurityCode 高位、Modify/Delete 用事件的方向、Modify 扣筆數、市價單上價位、補位搜尋（起點 tick、起點 word）、補位條件、
+  清簿漏清 L1、清簿／標 stale 的發佈條件、委託表掃描少一個 bucket——**20 種全部抓到**。
+
+**整合：`omdc_top.sv`** = 前端 → event FIFO（512 筆，只收簿引擎用得到的事件）→ 簿引擎。
+FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新事件」的一拍之前都繼續丟，然後排入一個等同 DR status 2 的標記
+（全部簿 stale），與前後事件保持順序，所以掉過訊息之後不會有簿看起來是正確的。`cfg_pause` 讓簿引擎暫停（軟體改表時用），事件在 FIFO 排隊。
+
+驗證（`hw/tb/tb_omdc_top.cpp`）：MAC frame 進、快照出，對照 C++ 全鏈 `omdc::Arbiter → OmdcEventSink → hwmodel`：
+
+| 情境 | 結果 |
+|---|---|
+| 序列（一次一個 frame）：單線；A+B 各掉 3%＋0.2% 兩線同時掉（真 gap） | 快照完全相同（含時間戳） |
+| 兩埠線速、B 線同切法、各掉 4%，深度 5／10 | 快照完全相同（時間戳除外）；沒有 frame 被拒、沒有事件被丟；FIFO 最高 217／512；簿引擎忙碌 22% |
+| 線速中暫停簿引擎約 25 萬拍 | FIFO 滿、丟 497 筆、1 個標記；標記之前與模型相同，標記時每本簿保持原內容並轉 stale，之後沒有非 stale 的快照 |
+
+植入錯誤：FIFO 過濾掉 gap、丟棄後沒記住（沒有標記）、標記誤用 DR status 1——3 種全部抓到。
+結論：在合成資料上，簿引擎比前端快得多（前端開始拒收 frame 時簿引擎才忙 40% 左右），瓶頸在前端與線速。
+
+尚未做：合成與時序收斂（價格段搜尋、倒數乘法、cuckoo hash 都還是單拍組合邏輯，要切 pipeline）、委託表容量放大（URAM／外部記憶體，§4.7）、
+清簿改世代編號、**硬體 refresh 恢復**（目前 stale 後要等 Sequence Reset／DR 清簿；refresh 快照重建仍在軟體 `SnapshotSync`）、快照 DMA。
+
+```bash
+./build/tb_book_engine      # 簿引擎 vs hwmodel；--quick 是 ctest 用的較小版本
+./build/tb_omdc_top         # frame → 快照，整條路徑
+python3 hw/tb/mutation_check.py build book   # 只跑簿引擎的植入錯誤（frontend / book / top，省略 = 全部）
 ```
 
 ## 合成資料模型（`include/obl/sim/generator.hpp`）
@@ -653,4 +723,7 @@ Nasdaq ITCH 熱門 20 檔、模擬封包、≥20 筆的爆量封包 p50（同一
 - [ ] OMD-C RTS client（小缺口補洞，省下 refresh；每日 1,000 次請求預算）
 - [ ] OMD-C SF 硬體（FPGA）解行情：規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)
   - [x] 第 2 階段前端 RTL（MAC → UDP → A/B 仲裁 → 切割 → 正規化事件），與 C++ 仲裁器逐筆一致（`hw/`）
-  - [ ] 合成／時序收斂、MAC/PCS、DMA；第 3 階段簿引擎
+  - [x] 位元精確 hwmodel（只記價位總量＋筆數、cuckoo 委託表＋stash），與軟體 L3 簿逐筆一致
+  - [x] 第 3 階段簿引擎 RTL，與 hwmodel 逐筆一致；前端＋簿引擎整合（frame → 快照）
+  - [ ] 硬體 refresh 恢復、清簿世代編號、委託表放大
+  - [ ] 合成／時序收斂、MAC/PCS、DMA

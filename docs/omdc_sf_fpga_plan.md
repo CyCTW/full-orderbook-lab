@@ -417,7 +417,9 @@
 - Constrained random（封包切法、A/B 時間差、丟包率）＋功能覆蓋率（每種仲裁情況、每種 hazard 距離、每個 tick 分段）。
 - 形式驗證（SymbiYosys）：仲裁器（每個序號恰好處理一次、不亂序）、委託表（插入後一定查得到、刪除後查不到）。
 - 植入錯誤檢查測試本身（本 repo 的慣例）：例如 forwarding 漏掉一拍、部分重疊少跳一則、補位漏看在途寫入，測試都必須抓到。
-  前端的植入錯誤腳本：`hw/tb/mutation_check.py`（12 種，全部抓到）。
+  植入錯誤腳本 `hw/tb/mutation_check.py`：前端 12 種、簿引擎 20 種、整合 3 種，全部抓到。
+- 簿引擎（`hw/tb/tb_book_engine.cpp`）與 `hwmodel` 逐筆比對快照與計數器；整條路徑（`hw/tb/tb_omdc_top.cpp`）從 MAC frame
+  比對到快照，含線速與 event FIFO 溢位。
 
 ### 7.4 硬體在環
 
@@ -493,5 +495,21 @@ SP 的 Aggregate Order Book Update (53) 是交易所算好的 10 個 tick 深度
 - 序號超前的封包存在 hold slot（每頻道最多 MAXH 個，2 KiB 一個），補洞後從 slot 記憶體重放。
 - cut-through 之下訊息結構錯誤無法整包丟棄：已送出的照送，其餘回報 `MALFORMED [first, last]`，由下游當成 gap 處理。
 
-延遲（閒置）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns），不含 MAC/PCS。尚未做：合成／時序收斂、MAC/PCS 與 CDC、
-DMA、spread table 換算、第 3 階段簿引擎。
+延遲（閒置）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns），不含 MAC/PCS。尚未做：合成／時序收斂、MAC/PCS 與 CDC、DMA。
+
+**第 1 階段 hwmodel 與第 3 階段簿引擎 RTL（2026-12-04）**：`include/obl/hwmodel/book_engine.hpp` 是位元精確規格
+（README「OMD-C 簿引擎」一節有完整規則），與軟體 L3 簿差分測試逐筆相同；`hw/rtl/book_engine.sv` 與它逐筆相同
+（快照序列與 15 個計數器，20 種植入錯誤全部抓到）；`hw/rtl/omdc_top.sv` 把前端、event FIFO 與簿引擎串起來，
+frame → 快照與 C++ 全鏈相同。與 §4.7–4.9 原構想的差異：
+
+- **不維護價位內佇列**：每 tick 只記總量與筆數（§1.2 本來就把 L3 佇列排除在硬體外）；委託表照舊必要。
+- 委託表是兩張 4-way cuckoo 表＋16 格 stash，**沒有 forwarding**：簿引擎一次處理一個事件（訂閱的委託事件約 9 拍，
+  合成 session 平均 4.8 拍），同一委託或同一簿的連續事件自然看到前一個的寫入。被踢的 way 由全域計數器決定，模型可完全重現；
+  刪除時把 stash 中屬於空出 bucket 的委託搬回，負載 80% 下 stash 最高 2 格。
+- 價位梯＋兩層 bitmap（L0 每 64 tick、L1 每個 L0 word），清簿只清 L1（lazy）；前 N 快取就是上次發佈的內容，
+  補位最多 4 拍。
+- 清簿時委託表逐 bucket 掃描（2^B 拍）；量產版改世代編號。
+- event FIFO 滿時丟事件並排入「全部 stale」標記（等同 DR status 2），保持順序；合成資料線速下 FIFO 最高 217／512。
+- 每筆事件的 latency 目前約 9 拍，高於 §5.1 的預算；切 pipeline、時序收斂時再處理（瓶頸目前在前端）。
+
+尚未做：硬體 refresh 恢復（§6.3）、世代編號、委託表放大（URAM／外部記憶體）、合成／時序收斂、快照 DMA。
