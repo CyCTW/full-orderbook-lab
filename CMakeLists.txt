@@ -119,6 +119,13 @@ if(OBL_WITH_RTL)
     verilate(tb_omdc_frontend SOURCES ${OBL_OMDC_RTL} TOP_MODULE omdc_frontend PREFIX Vomdc_frontend
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
     add_test(NAME tb_omdc_frontend COMMAND tb_omdc_frontend --quick)
+
+    add_executable(tb_book_engine hw/tb/tb_book_engine.cpp)
+    target_include_directories(tb_book_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_book_engine SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
+    add_test(NAME tb_book_engine COMMAND tb_book_engine --quick)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
