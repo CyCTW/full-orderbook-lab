@@ -3,3 +3,4 @@
 *.pcap
 *.pcap.gz
 compile_commands.json
+__pycache__/
